@@ -417,6 +417,47 @@ Deletes an SSRS report entry by name.
 dbt-dagsterizer meta report-delete --name daily_sales
 ```
 
+### `meta python-job`
+
+Creates/updates a `python_jobs` entry in `dagsterization.yml`. The configured Python callable runs from the code location after the given dbt model materializes.
+
+```bash
+dbt-dagsterizer meta python-job \
+  --name notify_ops \
+  --model fct_orders_daily \
+  --callable mypackage.hooks.notify \
+  --resources mssql \
+  --kwargs "channel=#data-platform" \
+  --enabled
+```
+
+Flags:
+
+- `--name`: unique job name; becomes the asset key `python_jobs/<name>` and the job `<name>_job`
+- `--model`: dbt model whose materialization triggers the callable (must exist in the manifest)
+- `--callable`: dotted import path, e.g. `mypackage.hooks.notify`, or `hello_world.write_hello` for `dbt_project/python/hello_world.py`
+- `--enabled/--disabled`: when enabled, the asset auto-materializes eagerly after the upstream model (default: enabled)
+- `--group`: asset group in the UI (default: `python_jobs`)
+- `--description`: asset description shown in the UI
+- `--resources`: comma-separated built-in resource keys exposed to the callable as `context.resources.<name>` (`dbt`, `starrocks`, `mssql`, `ssrs_agent`)
+- `--kwargs`: comma-separated `key=value` pairs passed to the callable as keyword arguments; values are stored as strings
+- `--prepare/--no-prepare`: when enabled, runs `dbt parse` if the manifest is missing or stale
+
+Notes:
+
+- The callable receives the Dagster context as its first positional argument when it declares a positional parameter; zero-argument callables are supported.
+- The module is imported at execution time, so an import failure fails that run rather than blocking code-location load.
+- The module must be importable from the code location process: `dbt_project/python/` (so `--callable hello_world.write_hello` works for `dbt_project/python/hello_world.py`, because the path is appended to `sys.path` when `python_jobs` is configured), the code-location package (`--callable my_code_location.python_jobs.hello_world.write_hello`), or a project dependency. Nothing else under `dbt_project/` is importable.
+- See [dagsterization-yml.md](dagsterization-yml.md) (Python Jobs section) for the full schema and limitations.
+
+### `meta python-job-delete`
+
+Deletes a `python_jobs` entry by name.
+
+```bash
+dbt-dagsterizer meta python-job-delete --name notify_ops
+```
+
 ### `macros sync`
 
 Syncs namespaced macro templates shipped with `dbt-dagsterizer` into a dbt project at `macros/dbt_dagsterizer/`.

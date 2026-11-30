@@ -64,6 +64,7 @@ replication:                        # Optional: StarRocks -> SQL Server replicat
   enabled: false
   entries: []
 ssrs_reports: []                    # Optional: SSRS subscription triggers
+python_jobs: []                     # Optional: Python callables run after a model materializes
 ```
 
 ---
@@ -812,6 +813,109 @@ dbt-dagsterizer meta report-delete --name daily_sales
 
 ---
 
+## Python Jobs
+
+Python jobs run an arbitrary Python callable from your code location after a dbt model materializes. It is an **optional** feature; no jobs are configured by default (`python_jobs: []`).
+
+### How it works
+
+1. Each entry in `python_jobs` gets a **python-job asset** (asset key `python_jobs/<name>`) plus a `define_asset_job` named `<name>_job`
+2. The asset depends on the dbt model asset through `deps`, so it executes **after** the dbt build completes (`@dbt_assets` emit materialization events, not files, so an `AssetIn`-style data dependency is not used)
+3. When `enabled: true`, the asset carries an eager automation condition, so the shared `default_automation_condition_sensor` requests a materialization as soon as the upstream model materializes; when `enabled: false`, it only runs when you launch `<name>_job` manually
+4. The callable is imported **at execution time**, so a missing module fails that run with a clear message instead of breaking code-location loading. Declaring the section also appends `dbt_project/python` to `sys.path`, so a callable can live there as `hello_world.write_hello`
+5. The run appears in the Dagster UI with `callable`, `upstream_dbt_model`, and any metadata the callable returns
+
+The python-job asset is **unpartitioned**. Its automation condition is tolerant of a partitioned upstream model: it fires when the latest partition in the current time window materializes, rather than waiting for every historical partition that will never be backfilled.
+
+### Callable contract
+
+The callable runs in the Dagster code-location process, not in the dbt subprocess, so its module must be importable **there**. Two locations work.
+
+`dbt_project/python/` — when the `python_jobs` section has at least one entry, `<dbt_project_dir>/python` is appended to `sys.path` at code-location load, so a module in that directory is addressed by its bare name:
+
+```yaml
+# lives at dbt_project/python/hello_world.py
+callable: hello_world.write_hello
+```
+
+This is dbt's own directory for Python code (shared with dbt python models), so hooks can sit next to the models they follow.
+
+The code-location package — any module inside the installed package (a src layout puts it under `src/<package_name>/`), or any project dependency, addressed with the full dotted path:
+
+```yaml
+callable: my_code_location.python_jobs.hello_world.write_hello
+```
+
+Because the entry is *appended* rather than prepended, an installed dependency or a code-location module with the same top-level name keeps priority; a file in `dbt_project/python` cannot shadow it. Registration happens once per process and only when the section is used, so projects without `python_jobs` see no import-path change.
+
+Nothing else under `dbt_project/` is on the import path, and setting `PYTHONPATH` in `.env` does not help: the dotenv is loaded after the interpreter has already built `sys.path`. Such a path can only come from the process environment before Dagster starts (local shell, or the deployed container's environment).
+
+```python
+# mypackage/hooks.py
+def notify(context, channel=None, urgent=False):
+    context.log.info(f"Notifying {channel}")
+    return {"channel": channel, "urgent": urgent}   # optional -> materialization metadata
+```
+
+- The Dagster context is passed as the **first positional argument** when the callable declares a positional parameter. A zero-argument callable (`def ping(): ...`) is supported and receives nothing.
+- Entries in `kwargs` are always passed as **keyword arguments**.
+- Returning a mapping merges it into the materialization metadata; any other non-`None` return value is recorded as `result`; raising an exception fails the run.
+
+### Configuration
+
+```yaml
+python_jobs:
+  - name: notify_ops
+    model: fct_orders_daily
+    callable: mypackage.hooks.notify
+    enabled: true
+    group: python_jobs
+    description: "Ping the on-call channel after daily orders refresh"
+    resources:
+      - mssql
+    kwargs:
+      channel: "#data-platform"
+      urgent: true
+```
+
+**Fields**:
+
+| Field | Description | Default |
+|-------|-------------|---------|
+| `name` | Unique job name; drives the asset key `python_jobs/<name>` and the job `<name>_job`. Characters outside `[A-Za-z0-9_]` are replaced with `_` (required) | — |
+| `model` | dbt model whose materialization triggers the callable; must exist in the manifest (required) | — |
+| `callable` | Dotted import path to the callable, e.g. `hello_world.write_hello` for `dbt_project/python/hello_world.py`, or `mypackage.hooks.notify` (required); see Callable contract | — |
+| `enabled` | When `true`, the asset auto-materializes eagerly after the upstream model | `true` |
+| `group` | Asset group shown in the UI | `python_jobs` |
+| `description` | Asset description shown in the UI | generated from the model and callable |
+| `resources` | Names from the built-in resource registry (`dbt`, `starrocks`, `mssql`, `ssrs_agent`) exposed as `context.resources.<name>` | none |
+| `kwargs` | Static keyword arguments passed to the callable; YAML values are passed through as written, and CLI `--kwargs` values are always strings | none |
+
+Validation rejects duplicate names, models missing from the manifest, malformed callable paths, unknown resource names, unrecognized fields, and a generated job name that collides with an existing dbt or replication job.
+
+### Limitations
+
+- The callable runs **in the code location process**, so its module has to be importable there: `dbt_project/python/`, the code-location package, or a dependency (see Callable contract). There is also no option today to launch it as an external container or command; long-running work should live behind a job trigger instead.
+- Python jobs are unpartitioned, so a per-partition Python step is not supported. Use `replication` (per-partition dlt runs) or add a partitioned asset by hand.
+- A schedule cannot target `<name>_job`: schedules resolve dbt jobs only. Trigger the job manually from the UI, or let the automation condition fire it.
+
+### CLI equivalent
+
+```bash
+dbt-dagsterizer meta python-job \
+  --name notify_ops \
+  --model fct_orders_daily \
+  --callable mypackage.hooks.notify \
+  --resources mssql \
+  --kwargs "channel=#data-platform" \
+  --enabled
+
+# Remove a python job entry
+dbt-dagsterizer meta python-job-delete --name notify_ops
+```
+
+---
+
 ## Complete Example
 
 Here's a realistic `dagsterization.yml` for a multi-layer dbt project:
@@ -931,6 +1035,15 @@ ssrs_reports:
     model: fact_orders_daily
     subscription_description: "Daily sales report subscription"
     enabled: true
+
+# Optional: Python callables after a model materializes
+python_jobs:
+  - name: notify_ops
+    model: fact_orders_daily
+    callable: mypackage.hooks.notify
+    enabled: true
+    kwargs:
+      channel: "#data-platform"
 ```
 
 ---
@@ -1004,6 +1117,13 @@ dbt-dagsterizer meta report \
   --name daily_sales \
   --model fact_orders_daily \
   --subscription-description "Daily sales report subscription" \
+  --enabled
+
+# Configure a Python job to run after a model materializes
+dbt-dagsterizer meta python-job \
+  --name notify_ops \
+  --model fact_orders_daily \
+  --callable mypackage.hooks.notify \
   --enabled
 
 # Validate

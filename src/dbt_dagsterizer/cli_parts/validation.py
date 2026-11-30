@@ -9,9 +9,16 @@ import click
 
 from ..cron import cron_expression_warnings, validate_cron_expression
 from ..dbt.manifest_prepare import load_manifest, manifest_path
+from ..orchestration_config import (
+    PYTHON_JOB_DEFAULT_GROUP,
+    normalize_timezone,
+    python_job_asset_name,
+    python_job_job_name,
+    validate_callable_path,
+)
 from ..orchestration_config import index as index_orch
-from ..orchestration_config import normalize_timezone
 from ..orchestration_config import save as save_orch
+from ..resources import RESOURCE_KEYS
 from .common import existing_model_names
 
 
@@ -105,6 +112,142 @@ _SCHEDULE_KNOWN_KEYS_BY_TYPE: dict[str, frozenset[str]] = {
         }
     ),
 }
+
+
+_PYTHON_JOB_KNOWN_KEYS = frozenset(
+    {"name", "model", "callable", "enabled", "group", "description", "resources", "kwargs"}
+)
+
+
+def _declared_job_names(*, orchestration: dict[str, Any]) -> set[str]:
+    """Every Dagster job name a schedule/sensor may already target."""
+    names: set[str] = set()
+    jobs = orchestration.get("jobs")
+    if isinstance(jobs, dict):
+        names.update(str(name) for name in jobs if isinstance(name, str))
+    asset_jobs = orchestration.get("asset_jobs")
+    if isinstance(asset_jobs, list):
+        for model in asset_jobs:
+            if isinstance(model, str) and model.strip():
+                names.add(f"dbt_{model.strip()}_asset_job")
+    replication = orchestration.get("replication")
+    if isinstance(replication, dict) and isinstance(replication.get("entries"), list):
+        for entry in replication["entries"]:
+            if isinstance(entry, dict) and isinstance(entry.get("model"), str) and entry["model"].strip():
+                names.add(f"replicate_{entry['model'].strip()}_job")
+    return names
+
+
+def _validate_python_jobs(
+    *,
+    orchestration: dict[str, Any],
+    existing_models: set[str] | None,
+    declared_job_names: set[str],
+) -> list[ValidationIssue]:
+    """Validate the ``python_jobs`` section.
+
+    ``existing_models`` is ``None`` for structure-only validation, which skips
+    the manifest lookup.
+    """
+    issues: list[ValidationIssue] = []
+    entries = orchestration.get("python_jobs")
+    if entries is None:
+        return issues
+    if not isinstance(entries, list):
+        issues.append(ValidationIssue("error", "python_jobs must be a list"))
+        return issues
+
+    seen_names: set[str] = set()
+    seen_asset_names: set[str] = set()
+    for i, entry in enumerate(entries):
+        label = f"python_jobs[{i}]"
+        if not isinstance(entry, dict):
+            issues.append(ValidationIssue("error", f"{label} must be a mapping"))
+            continue
+
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            issues.append(ValidationIssue("error", f"{label}.name must be non-empty"))
+        else:
+            name = name.strip()
+            label = f"python_jobs '{name}'"
+            if name in seen_names:
+                issues.append(ValidationIssue("error", f"{label} duplicates an existing name"))
+            seen_names.add(name)
+            asset_name = python_job_asset_name(name)
+            if asset_name in seen_asset_names:
+                issues.append(
+                    ValidationIssue("error", f"{label} collides with another job once sanitized to '{asset_name}'")
+                )
+            seen_asset_names.add(asset_name)
+            if asset_name != name:
+                issues.append(
+                    ValidationIssue(
+                        "warn",
+                        f"{label}.name contains characters that are not valid in an asset key; "
+                        f"the asset will be '{PYTHON_JOB_DEFAULT_GROUP}/{asset_name}'",
+                    )
+                )
+            job_name = python_job_job_name(name)
+            if job_name in declared_job_names:
+                issues.append(
+                    ValidationIssue("error", f"{label} would generate job name '{job_name}', which already exists")
+                )
+            else:
+                declared_job_names.add(job_name)
+
+        for key in sorted(k for k in entry if k not in _PYTHON_JOB_KNOWN_KEYS):
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    f"{label}: unrecognized field '{key}'. Known fields are: {sorted(_PYTHON_JOB_KNOWN_KEYS)}",
+                )
+            )
+
+        model = entry.get("model")
+        if not isinstance(model, str) or not model.strip():
+            issues.append(ValidationIssue("error", f"{label}.model must be non-empty"))
+        elif existing_models is not None and model.strip() not in existing_models:
+            issues.append(ValidationIssue("error", f"{label} references missing dbt model '{model.strip()}'"))
+
+        callable_ = entry.get("callable")
+        if not isinstance(callable_, str) or not callable_.strip():
+            issues.append(ValidationIssue("error", f"{label}.callable must be a non-empty dotted path"))
+        else:
+            try:
+                validate_callable_path(callable_)
+            except ValueError as exc:
+                issues.append(ValidationIssue("error", f"{label}: {exc}"))
+
+        enabled = entry.get("enabled")
+        if enabled is not None and not isinstance(enabled, bool):
+            issues.append(ValidationIssue("error", f"{label}.enabled must be boolean when set"))
+
+        for key in ("group", "description"):
+            value = entry.get(key)
+            if value is not None and not isinstance(value, str):
+                issues.append(ValidationIssue("error", f"{label}.{key} must be a string when set"))
+
+        resources = entry.get("resources")
+        if resources is not None:
+            if not isinstance(resources, list) or not all(isinstance(r, str) and r.strip() for r in resources):
+                issues.append(ValidationIssue("error", f"{label}.resources must be a list of resource names"))
+            else:
+                unknown = sorted({r.strip() for r in resources} - set(RESOURCE_KEYS))
+                if unknown:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{label}.resources references unknown resource(s) {unknown}; "
+                            f"available: {', '.join(sorted(RESOURCE_KEYS))}",
+                        )
+                    )
+
+        kwargs = entry.get("kwargs")
+        if kwargs is not None and not isinstance(kwargs, dict):
+            issues.append(ValidationIssue("error", f"{label}.kwargs must be a mapping when set"))
+
+    return issues
 
 
 def validate_orchestration(
@@ -579,6 +722,14 @@ def validate_orchestration(
             if enabled is not None and not isinstance(enabled, bool):
                 issues.append(ValidationIssue("error", f"ssrs_reports[{i}].enabled must be boolean when set"))
 
+    issues.extend(
+        _validate_python_jobs(
+            orchestration=orchestration,
+            existing_models=existing_models,
+            declared_job_names=set(derived_job_names),
+        )
+    )
+
     if require_file_exists and not orchestration_path.exists():
         issues.append(ValidationIssue("error", f"orchestration file not found: {orchestration_path}"))
     return issues
@@ -762,6 +913,14 @@ def validate_orchestration_structure(*, orchestration: dict[str, Any]) -> list[V
                 issues.append(
                     ValidationIssue("error", f"ssrs_reports[{i}].subscription_description must be non-empty")
                 )
+
+    issues.extend(
+        _validate_python_jobs(
+            orchestration=orchestration,
+            existing_models=None,
+            declared_job_names=_declared_job_names(orchestration=orchestration),
+        )
+    )
 
     _ = idx
     return issues

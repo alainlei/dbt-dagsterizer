@@ -32,6 +32,9 @@ def source_specs(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("dbt_dagsterizer.jobs.dbt.jobs.get_dbt_jobs", lambda: [])
     monkeypatch.setattr("dbt_dagsterizer.jobs.replication.get_replication_jobs", lambda: [])
+    monkeypatch.setattr(
+        "dbt_dagsterizer.jobs.python_jobs.auto_config.build_auto_python_job_specs", lambda: []
+    )
     monkeypatch.setattr("dbt_dagsterizer.schedules.dbt.schedules.get_dbt_schedules", lambda: [])
     monkeypatch.setattr(
         "dbt_dagsterizer.schedules.replication.get_replication_schedules", lambda: []

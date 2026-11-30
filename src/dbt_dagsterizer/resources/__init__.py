@@ -3,6 +3,10 @@ from .mssql import make_mssql_resource
 from .ssrs_agent import make_ssrs_agent_resource
 from .starrocks import make_starrocks_resource
 
+# Keys Dagster resolves for assets via ``required_resource_keys``.  Keep in sync
+# with :func:`get_resources` below (asserted in tests/test_python_jobs.py).
+RESOURCE_KEYS: tuple[str, ...] = ("dbt", "starrocks", "mssql", "ssrs_agent")
+
 
 def get_resources():
     return {

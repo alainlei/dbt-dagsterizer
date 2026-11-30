@@ -4,6 +4,8 @@ import re
 
 import dagster as dg
 
+from ..automation import unpartitioned_downstream_eager_condition
+
 
 def _sanitized_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", name)
@@ -12,20 +14,11 @@ def _sanitized_name(name: str) -> str:
 def _eager_report_condition() -> dg.AutomationCondition:
     """Eager condition tolerant of partitioned upstream dbt models.
 
-    The report asset is unpartitioned while its upstream dbt model may be
-    daily-partitioned, so the asset depends on every upstream partition.
-    Stock ``eager()`` gates on ``~any_deps_missing()``, which stays true
-    forever when historical partitions were never materialized and thus never
-    triggers the report. Scoping the missing check to the latest time window
-    lets the report fire after each successful upstream partition
-    materialization.
+    See :func:`dbt_dagsterizer.assets.automation.unpartitioned_downstream_eager_condition`;
+    report assets are unpartitioned while their upstream dbt model may be
+    daily-partitioned.
     """
-    return dg.AutomationCondition.eager().replace(
-        "any_deps_missing",
-        dg.AutomationCondition.any_deps_match(
-            dg.AutomationCondition.missing() & dg.AutomationCondition.in_latest_time_window()
-        ).with_label("any_deps_missing_in_latest_time_window"),
-    )
+    return unpartitioned_downstream_eager_condition()
 
 
 def build_ssrs_report_assets(*, specs: list[dict]) -> list:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,21 @@ class ReplicationEntry:
     write_disposition: str
     partition_column: str | None
     primary_key: str | None = None
+
+
+def _defaults() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "timezone": "UTC",
+        "jobs": {},
+        "asset_jobs": [],
+        "partitions": {},
+        "schedules": {},
+        "partition_change": {"detectors": [], "propagators": []},
+        "replication": {"enabled": False, "entries": []},
+        "ssrs_reports": [],
+        "python_jobs": [],
+    }
 
 
 def _yaml() -> YAML:
@@ -56,32 +72,12 @@ def normalize_timezone(timezone: object, *, default: str = "UTC") -> str:
 def load_or_create(path: Path) -> MutableMapping[str, Any]:
     y = _yaml()
     if not path.exists():
-        return {
-            "version": 1,
-            "timezone": "UTC",
-            "jobs": {},
-            "asset_jobs": [],
-            "partitions": {},
-            "schedules": {},
-            "partition_change": {"detectors": [], "propagators": []},
-            "replication": {"enabled": False, "entries": []},
-            "ssrs_reports": [],
-        }
+        return _defaults()
 
     with path.open("r", encoding="utf-8") as f:
         data = y.load(f)
     if data is None:
-        return {
-            "version": 1,
-            "timezone": "UTC",
-            "jobs": {},
-            "asset_jobs": [],
-            "partitions": {},
-            "schedules": {},
-            "partition_change": {"detectors": [], "propagators": []},
-            "replication": {"enabled": False, "entries": []},
-            "ssrs_reports": [],
-        }
+        return _defaults()
     if not isinstance(data, MutableMapping):
         raise ValueError(f"Orchestration config must be a mapping: {path}")
 
@@ -120,6 +116,9 @@ def load_or_create(path: Path) -> MutableMapping[str, Any]:
 
     if "ssrs_reports" not in data:
         data["ssrs_reports"] = []
+
+    if "python_jobs" not in data:
+        data["python_jobs"] = []
 
     return data
 
@@ -746,6 +745,103 @@ def delete_ssrs_report(*, data: MutableMapping[str, Any], name: str) -> bool:
     if len(reports_filtered) == len(reports):
         return False
     data["ssrs_reports"] = reports_filtered
+    return True
+
+
+PYTHON_JOB_DEFAULT_GROUP = "python_jobs"
+
+
+def python_job_asset_name(name: str) -> str:
+    """Asset-key-safe form of a python job name."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+
+
+def python_job_job_name(name: str) -> str:
+    """Dagster job name generated for a python job entry.
+
+    The ``_job`` suffix keeps it distinct from the asset key and from Dagster's
+    implicit ``__ASSET_JOB``.
+    """
+    return f"{python_job_asset_name(name)}_job"
+
+
+def validate_callable_path(value: str) -> str:
+    """Return a normalized dotted import path, raising when it is not importable-shaped.
+
+    A callable path must be at least two dot-separated Python identifiers, e.g.
+    ``mypackage.hooks.notify``.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("callable must be a non-empty dotted path, e.g. 'mypackage.hooks.notify'")
+    parts = raw.split(".")
+    if len(parts) < 2:
+        raise ValueError(f"callable '{raw}' must be a dotted path including a module, e.g. 'mypackage.hooks.notify'")
+    for part in parts:
+        if not part.isidentifier():
+            raise ValueError(f"callable '{raw}' contains an invalid path segment '{part}'")
+    return raw
+
+
+def set_python_job(
+    *,
+    data: MutableMapping[str, Any],
+    name: str,
+    model: str,
+    callable_: str,
+    enabled: bool = True,
+    group: str | None = None,
+    description: str | None = None,
+    resources: list[str] | None = None,
+    kwargs: Mapping[str, Any] | None = None,
+) -> None:
+    """Add or replace a ``python_jobs`` entry keyed by ``name``."""
+    name = name.strip()
+    if not name:
+        raise ValueError("python job name must be non-empty")
+    model = model.strip()
+    if not model:
+        raise ValueError("python job model must be non-empty")
+    callable_path = validate_callable_path(callable_)
+
+    entry: dict[str, Any] = {
+        "name": name,
+        "model": model,
+        "callable": callable_path,
+        "enabled": bool(enabled),
+    }
+    if group is not None and group.strip():
+        entry["group"] = group.strip()
+    if description is not None and description.strip():
+        entry["description"] = description.strip()
+    if resources:
+        entry["resources"] = sorted({r.strip() for r in resources if r and r.strip()})
+    if kwargs:
+        entry["kwargs"] = dict(kwargs)
+
+    jobs = _ensure_list(data, "python_jobs")
+
+    kept: list[Any] = []
+    for job in jobs:
+        if isinstance(job, Mapping) and job.get("name") == name:
+            continue
+        kept.append(job)
+
+    kept.append(entry)
+    data["python_jobs"] = kept
+
+
+def delete_python_job(*, data: MutableMapping[str, Any], name: str) -> bool:
+    name = name.strip()
+    if not name:
+        return False
+    jobs = data.get("python_jobs")
+    if not isinstance(jobs, list):
+        return False
+    kept = [j for j in jobs if not (isinstance(j, Mapping) and j.get("name") == name)]
+    if len(kept) == len(jobs):
+        return False
+    data["python_jobs"] = kept
     return True
 
 

@@ -16,12 +16,16 @@ from ..dbt.manifest_prepare import (
     run_dbt_parse,
 )
 from ..orchestration_config import (
+    PYTHON_JOB_DEFAULT_GROUP,
     delete_group_job,
+    delete_python_job,
     delete_ssrs_report,
     derive_job_name_for_model,
     resolve_orchestration_path,
     set_group_job,
+    set_python_job,
     set_ssrs_report,
+    validate_callable_path,
 )
 from ..orchestration_config import (
     index as index_orch,
@@ -59,6 +63,7 @@ from ..orchestration_config import (
 from ..orchestration_config import (
     set_timezone as orch_set_timezone,
 )
+from ..resources import RESOURCE_KEYS
 from .common import orchestration_path, resolve_dir_arg, select_models, split_csv
 from .validation import (
     save_orchestration_with_validation,
@@ -71,6 +76,20 @@ _HOUR_UNSET = -9999
 
 def _default_dbt_target() -> str:
     return os.getenv("DBT_TARGET") or os.getenv("LUBAN_DEFAULT_DBT_TARGET") or "development"
+
+
+def _parse_kwargs_csv(value: str) -> dict[str, str]:
+    """Parse ``key=value,key=value`` into a dict; all values stay strings."""
+    parsed: dict[str, str] = {}
+    for item in split_csv(value):
+        if "=" not in item:
+            raise click.ClickException(f"--kwargs entries must be key=value (got '{item}')")
+        key, _, raw = item.partition("=")
+        key = key.strip()
+        if not key:
+            raise click.ClickException("--kwargs entries must have a non-empty key")
+        parsed[key] = raw.strip()
+    return parsed
 
 
 def build_meta_group() -> click.Group:
@@ -974,6 +993,95 @@ def build_meta_group() -> click.Group:
         data = load_orch(target)
         if not delete_ssrs_report(data=data, name=name):
             raise click.ClickException(f"Report not found: {name}")
+        save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
+        click.echo(str(target))
+
+    @meta.command("python-job")
+    @click.option("--dbt-project-dir", default="./dbt_project", show_default=True)
+    @click.option("--path", "path_", default="dagsterization.yml", show_default=True)
+    @click.option("--name", required=True, help="Python job identifier (unique per project)")
+    @click.option("--model", required=True, help="dbt model whose materialization triggers the job")
+    @click.option("--callable", "callable_", required=True, help="Dotted path, e.g. mypkg.hooks.notify")
+    @click.option("--enabled/--disabled", default=True, show_default=True)
+    @click.option("--group", default="", help=f"Asset group name (default: {PYTHON_JOB_DEFAULT_GROUP})")
+    @click.option("--description", default="", help="Asset description shown in the Dagster UI")
+    @click.option("--resources", default="", help=f"Comma-separated resource keys to expose: {', '.join(sorted(RESOURCE_KEYS))}")
+    @click.option("--kwargs", "kwargs_csv", default="", help="Static keyword arguments as key=value,key=value")
+    @click.option("--prepare/--no-prepare", default=True, show_default=True)
+    @click.option("--parse/--no-parse", default=False, show_default=True)
+    def meta_python_job(
+        dbt_project_dir: str,
+        path_: str,
+        name: str,
+        model: str,
+        callable_: str,
+        enabled: bool,
+        group: str,
+        description: str,
+        resources: str,
+        kwargs_csv: str,
+        prepare: bool,
+        parse: bool,
+    ) -> None:
+        """Run a Python callable after a dbt model materializes."""
+        dbt_project_path = resolve_dir_arg(dbt_project_dir)
+        if not dbt_project_path.exists():
+            raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
+
+        try:
+            callable_path = validate_callable_path(callable_)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+        resource_keys = split_csv(resources)
+        unknown = sorted(set(resource_keys) - set(RESOURCE_KEYS))
+        if unknown:
+            raise click.ClickException(
+                f"Unknown resource(s) {unknown}; available: {', '.join(sorted(RESOURCE_KEYS))}"
+            )
+
+        target = orchestration_path(dbt_project_dir=dbt_project_path, path_=path_)
+        data = load_orch(target)
+        set_python_job(
+            data=data,
+            name=name,
+            model=model,
+            callable_=callable_path,
+            enabled=enabled,
+            group=group or None,
+            description=description or None,
+            resources=resource_keys or None,
+            kwargs=_parse_kwargs_csv(kwargs_csv) or None,
+        )
+        save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
+        if parse:
+            run_dbt_parse(
+                dbt_project_dir=dbt_project_path,
+                dbt_profiles_dir=dbt_project_path,
+                dbt_target=_default_dbt_target(),
+            )
+        click.echo(str(target))
+
+    @meta.command("python-job-delete")
+    @click.option("--dbt-project-dir", default="./dbt_project", show_default=True)
+    @click.option("--path", "path_", default="dagsterization.yml", show_default=True)
+    @click.option("--name", required=True)
+    @click.option("--prepare/--no-prepare", default=True, show_default=True)
+    def meta_python_job_delete(
+        dbt_project_dir: str,
+        path_: str,
+        name: str,
+        prepare: bool,
+    ) -> None:
+        """Remove a python_jobs entry."""
+        dbt_project_path = resolve_dir_arg(dbt_project_dir)
+        if not dbt_project_path.exists():
+            raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
+
+        target = orchestration_path(dbt_project_dir=dbt_project_path, path_=path_)
+        data = load_orch(target)
+        if not delete_python_job(data=data, name=name):
+            raise click.ClickException(f"Python job not found: {name}")
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         click.echo(str(target))
 

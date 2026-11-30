@@ -1,5 +1,7 @@
 def get_assets():
     from .dbt.assets import get_dbt_assets
+    from .python_jobs.auto_config import build_auto_python_job_specs
+    from .python_jobs.factory import build_python_job_assets
     from .replication import get_replication_assets
     from .sources.automation import (
         load_filtered_observable_sources,
@@ -23,6 +25,7 @@ def get_assets():
         specs=load_unobserved_source_specs(),
     )
     ssrs_report_assets = build_ssrs_report_assets(specs=build_auto_ssrs_report_specs())
+    python_job_assets = build_python_job_assets(specs=build_auto_python_job_specs())
     replication_assets = get_replication_assets()
 
     return (
@@ -35,4 +38,5 @@ def get_assets():
         + replication_assets
     )
         + ssrs_report_assets
+        + python_job_assets
     )
