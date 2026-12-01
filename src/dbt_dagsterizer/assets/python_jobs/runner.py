@@ -2,7 +2,9 @@
 
 The callable is imported at **execution** time rather than at definition time so
 that an import error surfaces as a failed run with a clear message instead of
-breaking code-location loading for the whole project.
+breaking code-location loading for the whole project.  Because the importing
+process is the one that runs the step, ``dbt_project/python`` is re-added to that
+process's ``sys.path`` from the spec before the import is attempted.
 """
 from __future__ import annotations
 
@@ -12,6 +14,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import dagster as dg
+
+from .auto_config import ensure_spec_python_dir_on_path
 
 _POSITIONAL_KINDS = (
     inspect.Parameter.POSITIONAL_ONLY,
@@ -69,6 +73,7 @@ def run_python_job(*, context: Any, spec: Mapping[str, Any]) -> dg.MaterializeRe
     are always passed as keyword arguments.  A mapping return value is merged
     into the materialization metadata.
     """
+    ensure_spec_python_dir_on_path(spec)
     target = load_callable(spec["callable"])
     call_kwargs = dict(spec.get("kwargs") or {})
     args: tuple[Any, ...] = (context,) if _accepts_positional_argument(target) else ()

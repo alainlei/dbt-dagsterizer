@@ -25,6 +25,7 @@ def _spec(**overrides) -> dict:
         "model": "fct_sales_daily",
         "upstream_relation": ["dbt", "dwh", "dws", "fct_sales_daily"],
         "callable": CALLABLE,
+        "dbt_python_dir": None,
         "group": "python_jobs",
         "description": None,
         "resources": [],
@@ -145,6 +146,7 @@ def test_build_auto_python_job_specs(monkeypatch, tmp_path: Path):
             "model": "fct_sales_daily",
             "upstream_relation": ["dbt", "dwh", "dws", "fct_sales_daily"],
             "callable": CALLABLE,
+            "dbt_python_dir": None,
             "group": "python_jobs",
             "description": None,
             "resources": [],
@@ -244,7 +246,7 @@ def test_register_dbt_python_path_appends_directory(tmp_path: Path, dbt_python_i
 
     assert added == str((tmp_path / "python").resolve())
     assert sys.path[-1] == added
-    assert register_dbt_python_path(dbt_project_dir=tmp_path) is None
+    assert register_dbt_python_path(dbt_project_dir=tmp_path) == added
     assert sys.path.count(added) == 1
 
 
@@ -346,6 +348,60 @@ def test_callable_resolves_and_runs_from_dbt_project_python(monkeypatch, tmp_pat
     metadata = result.get_asset_materialization_events()[0].event_specific_data.materialization.metadata
     assert metadata["context_seen"].value is True
     assert Path(str(metadata["path"].value)) == tmp_path / "hello.txt"
+
+
+def test_specs_record_dbt_python_dir(monkeypatch, tmp_path: Path, dbt_python_isolated):
+    from dbt_dagsterizer.assets.python_jobs import auto_config
+
+    (tmp_path / "python").mkdir()
+    _patch_config(
+        monkeypatch,
+        tmp_path,
+        {"python_jobs": [{"name": "n", "model": "fct_sales_daily", "callable": "hello_world.write_hello"}]},
+    )
+
+    specs = auto_config.build_auto_python_job_specs()
+    assert specs[0]["dbt_python_dir"] == str((tmp_path / "python").resolve())
+
+
+def test_ensure_spec_python_dir_ignores_missing_record():
+    from dbt_dagsterizer.assets.python_jobs.auto_config import ensure_spec_python_dir_on_path
+
+    assert ensure_spec_python_dir_on_path({}) is None
+    assert ensure_spec_python_dir_on_path({"dbt_python_dir": None}) is None
+    assert ensure_spec_python_dir_on_path({"dbt_python_dir": ""}) is None
+
+
+def test_run_restores_dbt_python_dir_in_the_run_process(monkeypatch, tmp_path: Path, dbt_python_isolated):
+    """A step may run where the code location was never imported, so the runner has to
+    re-append dbt_project/python before importing the callable."""
+    from dbt_dagsterizer.assets.python_jobs import auto_config
+    from dbt_dagsterizer.assets.python_jobs.factory import build_python_job_assets
+
+    python_dir = tmp_path / "python"
+    python_dir.mkdir()
+    (python_dir / "late_probe.py").write_text(
+        "def run(context):\n    return {'ran': True}\n",
+        encoding="utf-8",
+    )
+    _patch_config(
+        monkeypatch,
+        tmp_path,
+        {"python_jobs": [{"name": "late", "model": "fct_sales_daily", "callable": "late_probe.run"}]},
+    )
+
+    specs = auto_config.build_auto_python_job_specs()
+    dbt_python_isolated.append("late_probe")
+    registered = str(python_dir.resolve())
+
+    # Simulate the run process: same definitions, no load-time sys.path entry.
+    sys.path[:] = [entry for entry in sys.path if entry != registered]
+
+    result = dg.materialize(build_python_job_assets(specs=specs), resources={})
+    assert result.success
+    assert registered in sys.path
+    metadata = result.get_asset_materialization_events()[0].event_specific_data.materialization.metadata
+    assert metadata["ran"].value is True
 
 
 # --- asset definitions ------------------------------------------------------

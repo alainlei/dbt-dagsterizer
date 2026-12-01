@@ -447,7 +447,7 @@ Notes:
 
 - The callable receives the Dagster context as its first positional argument when it declares a positional parameter; zero-argument callables are supported.
 - The module is imported at execution time, so an import failure fails that run rather than blocking code-location load.
-- The module must be importable from the code location process: `dbt_project/python/` (so `--callable hello_world.write_hello` works for `dbt_project/python/hello_world.py`, because the path is appended to `sys.path` when `python_jobs` is configured), the code-location package (`--callable my_code_location.python_jobs.hello_world.write_hello`), or a project dependency. Nothing else under `dbt_project/` is importable.
+- The module must be importable from the code location process: `dbt_project/python/` (so `--callable hello_world.write_hello` works for `dbt_project/python/hello_world.py`, because that directory is put on `sys.path` when `python_jobs` is configured and re-applied in the process that runs the step), the code-location package (`--callable my_code_location.python_jobs.hello_world.write_hello`), or a project dependency. Nothing else under `dbt_project/` is importable.
 - See [dagsterization-yml.md](dagsterization-yml.md) (Python Jobs section) for the full schema and limitations.
 
 ### `meta python-job-delete`

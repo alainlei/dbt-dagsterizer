@@ -822,7 +822,7 @@ Python jobs run an arbitrary Python callable from your code location after a dbt
 1. Each entry in `python_jobs` gets a **python-job asset** (asset key `python_jobs/<name>`) plus a `define_asset_job` named `<name>_job`
 2. The asset depends on the dbt model asset through `deps`, so it executes **after** the dbt build completes (`@dbt_assets` emit materialization events, not files, so an `AssetIn`-style data dependency is not used)
 3. When `enabled: true`, the asset carries an eager automation condition, so the shared `default_automation_condition_sensor` requests a materialization as soon as the upstream model materializes; when `enabled: false`, it only runs when you launch `<name>_job` manually
-4. The callable is imported **at execution time**, so a missing module fails that run with a clear message instead of breaking code-location loading. Declaring the section also appends `dbt_project/python` to `sys.path`, so a callable can live there as `hello_world.write_hello`
+4. The callable is imported **at execution time**, so a missing module fails that run with a clear message instead of breaking code-location loading. Declaring the section also makes `dbt_project/python` importable, so a callable can live there as `hello_world.write_hello`
 5. The run appears in the Dagster UI with `callable`, `upstream_dbt_model`, and any metadata the callable returns
 
 The python-job asset is **unpartitioned**. Its automation condition is tolerant of a partitioned upstream model: it fires when the latest partition in the current time window materializes, rather than waiting for every historical partition that will never be backfilled.
@@ -831,14 +831,14 @@ The python-job asset is **unpartitioned**. Its automation condition is tolerant 
 
 The callable runs in the Dagster code-location process, not in the dbt subprocess, so its module must be importable **there**. Two locations work.
 
-`dbt_project/python/` — when the `python_jobs` section has at least one entry, `<dbt_project_dir>/python` is appended to `sys.path` at code-location load, so a module in that directory is addressed by its bare name:
+`dbt_project/python/` — when the `python_jobs` section has at least one entry, `<dbt_project_dir>/python` is appended to `sys.path`, so a module in that directory is addressed by its bare name:
 
 ```yaml
 # lives at dbt_project/python/hello_world.py
 callable: hello_world.write_hello
 ```
 
-This is dbt's own directory for Python code (shared with dbt python models), so hooks can sit next to the models they follow.
+This is dbt's own directory for Python code (shared with dbt python models), so hooks can sit next to the models they follow. The append happens both at code-location load and again in whichever process executes the step, because Dagster can run a step in a process that never imported your `definitions.py`. A `dbt_project/python` folder created after the code location loaded therefore needs no restart.
 
 The code-location package — any module inside the installed package (a src layout puts it under `src/<package_name>/`), or any project dependency, addressed with the full dotted path:
 
@@ -846,7 +846,7 @@ The code-location package — any module inside the installed package (a src lay
 callable: my_code_location.python_jobs.hello_world.write_hello
 ```
 
-Because the entry is *appended* rather than prepended, an installed dependency or a code-location module with the same top-level name keeps priority; a file in `dbt_project/python` cannot shadow it. Registration happens once per process and only when the section is used, so projects without `python_jobs` see no import-path change.
+Because the entry is *appended* rather than prepended, an installed dependency or a code-location module with the same top-level name keeps priority; a file in `dbt_project/python` cannot shadow it. The registration is idempotent per process, and projects that do not use `python_jobs` see no import-path change at all.
 
 Nothing else under `dbt_project/` is on the import path, and setting `PYTHONPATH` in `.env` does not help: the dotenv is loaded after the interpreter has already built `sys.path`. Such a path can only come from the process environment before Dagster starts (local shell, or the deployed container's environment).
 

@@ -1,7 +1,9 @@
 """Build python-job specs from the ``python_jobs`` section of dagsterization.yml.
 
 Using the section also makes ``dbt_project/python`` importable, so a callable may be
-declared as ``<module>.<function>`` against a file in that directory.
+declared as ``<module>.<function>`` against a file in that directory.  The directory is
+restored in whichever process executes the callable, not only the one that loaded the
+code location.
 """
 from __future__ import annotations
 
@@ -9,6 +11,7 @@ import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from ...dbt.manifest import iter_models, load_manifest
 from ...orchestration_config import (
@@ -32,30 +35,46 @@ def sanitized_group(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", name)
 
 
+def _append_dir_to_sys_path(directory: Path) -> str | None:
+    """Append an existing directory to ``sys.path`` exactly once."""
+    if not directory.is_dir():
+        return None
+
+    resolved = str(directory.resolve())
+    if resolved not in sys.path:
+        sys.path.append(resolved)
+    return resolved
+
+
 def register_dbt_python_path(*, dbt_project_dir: Path) -> str | None:
     """Append ``<dbt_project_dir>/python`` to ``sys.path`` so callables can live there.
 
     dbt keeps python-model helpers under ``dbt_project/python``, but python-job
-    callables execute in the Dagster code-location process, not in the dbt
-    subprocess, so the directory has to be added explicitly before a bare
-    ``callable: <module>.<fn>`` resolves.
+    callables execute in a Dagster process rather than the dbt subprocess, so the
+    directory has to be added explicitly before a bare ``callable: <module>.<fn>``
+    resolves.
 
     The entry is *appended*, never prepended: an installed dependency or a module of
     the code-location package keeps priority, so a stray ``api.py`` in the dbt project
-    cannot shadow a real package.  Repeated calls are a no-op (the spec builder runs
-    once for assets and once for jobs).  Returns the path that was added, or ``None``
-    when the directory does not exist or is already on the path.
+    cannot shadow a real package.  Repeated calls stay idempotent, because the spec
+    builder runs once for assets and once for jobs.  Returns the directory when it
+    exists, or ``None`` when it does not.
     """
-    python_dir = dbt_project_dir / "python"
-    if not python_dir.is_dir():
-        return None
+    return _append_dir_to_sys_path(dbt_project_dir / "python")
 
-    resolved = str(python_dir.resolve())
-    if resolved in sys.path:
-        return None
 
-    sys.path.append(resolved)
-    return resolved
+def ensure_spec_python_dir_on_path(spec: Mapping[str, Any]) -> str | None:
+    """Re-append the recorded ``dbt_project/python`` directory at execution time.
+
+    A run can execute in a process that never imported the code-location module, in
+    which case the load-time append is absent there.  Re-adding it from the spec keeps
+    ``dbt_project/python`` callables resolvable in the run process, and lets a python
+    directory created after code-location load work without a restart.
+    """
+    recorded = spec.get("dbt_python_dir")
+    if not isinstance(recorded, str) or not recorded:
+        return None
+    return _append_dir_to_sys_path(Path(recorded))
 
 
 def build_auto_python_job_specs() -> list[dict]:
@@ -63,7 +82,8 @@ def build_auto_python_job_specs() -> list[dict]:
 
     Returns an empty list, without touching the dbt manifest and without extending
     ``sys.path``, when the section is absent or empty.  Once the section is used,
-    ``dbt_project/python`` becomes importable for the rest of the process.
+    ``dbt_project/python`` becomes importable, and each spec records the directory so
+    the runner can restore it in the process that actually executes the callable.
     """
     dbt_project_dir = get_dbt_project_dir()
     cfg_path = resolve_orchestration_path(
@@ -79,7 +99,7 @@ def build_auto_python_job_specs() -> list[dict]:
     if not isinstance(entries, list) or not entries:
         return specs
 
-    register_dbt_python_path(dbt_project_dir=dbt_project_dir)
+    dbt_python_dir = register_dbt_python_path(dbt_project_dir=dbt_project_dir)
 
     manifest = load_manifest()
     models = list(iter_models(manifest))
@@ -150,6 +170,7 @@ def build_auto_python_job_specs() -> list[dict]:
                 "model": model,
                 "upstream_relation": model_relations[model],
                 "callable": callable_path,
+                "dbt_python_dir": dbt_python_dir,
                 "group": sanitized_group(group_name),
                 "description": description,
                 "resources": resource_keys,
