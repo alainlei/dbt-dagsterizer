@@ -13,12 +13,13 @@ dbt_project/
     └── manifest.json     ← dbt metadata (auto-generated)
 ```
 
-**Important**: This file is NOT a dbt schema YAML and is intentionally kept outside `dbt_project/models/` so dbt will not parse it.
+**Important**: This file is NOT a dbt schema YAML and is intentionally kept outside `dbt_project/models/` so dbt will not parse it. It is also not deployment configuration: profile output names and credentials belong in [environment configuration](env.md), not YAML target mappings. The manifest path above is the legacy default; destination routing uses separate manifests under `target/dagsterizer/<destination>/<sanitized-target>-<hash>/`.
 
 ## Purpose
 
 The file bridges dbt metadata (from `manifest.json`) with Dagster orchestration by declaring:
 
+- **dbt destinations** per SQL model (StarRocks, SQL Server, or independent builds on both)
 - **Partitioning strategy** for each model (daily, hourly, or unpartitioned)
 - **Job definitions** (per-model asset jobs or grouped jobs)
 - **Schedules** (when jobs should run)
@@ -31,6 +32,7 @@ The file bridges dbt metadata (from `manifest.json`) with Dagster orchestration 
 ```yaml
 version: 1                          # Config schema version
 timezone: UTC                       # Global schedule execution timezone
+model_destinations: {}              # Optional: SQL model -> nonempty destination list
 partitions:
   daily: []
   daily_config:
@@ -66,6 +68,73 @@ replication:                        # Optional: StarRocks -> SQL Server replicat
 ssrs_reports: []                    # Optional: SSRS subscription triggers
 python_jobs: []                     # Optional: Python callables run after a model materializes
 ```
+
+---
+
+## dbt Destinations (optional)
+
+By default, dbt SQL models build only on StarRocks. Opt in per model to native SQL Server builds, or to independent builds on both databases:
+
+Choose deployment-specific profile outputs in `.env` (or inject the same variables into the process environment):
+
+```dotenv
+DBT_TARGET=development
+DBT_MSSQL_TARGET=sqlserver_development
+```
+
+Keep model routing in `dagsterization.yml`:
+
+```yaml
+model_destinations:
+  finance_summary: [mssql]
+  shared_dimension: [starrocks, mssql]
+  orders: [starrocks]
+```
+
+| Model configuration | dbt execution | Dagster assets |
+| --- | --- | --- |
+| Omitted or `[starrocks]` | StarRocks only (existing behavior) | Existing StarRocks asset/key |
+| `[mssql]` | Direct SQL Server build; no intermediate StarRocks build | One `dbt_mssql` asset |
+| `[starrocks, mssql]` | Two independent dbt builds, one per target | Separate StarRocks and MSSQL assets |
+
+**Fields and target selection**:
+
+- `DBT_TARGET` and `DBT_MSSQL_TARGET` select **output-name strings** in the dbt project's `profiles.yml`. These are deployment settings, not connection definitions or YAML fields. `mssql` requires an output with `type: sqlserver`; `starrocks` requires `type: starrocks`.
+- `model_destinations` maps a dbt SQL model name to a nonempty list containing `starrocks`, `mssql`, or both, without duplicates. Unknown/ambiguous models and models disabled for their requested target are rejected. Model/directory name collisions that broaden dbt's fully qualified selectors are also rejected; rename the conflicting model or directory so builds and failed-only retries cannot select unintended models. Every unlisted model defaults to `[starrocks]`.
+- The StarRocks target is chosen from `DBT_TARGET`, then `LUBAN_DEFAULT_DBT_TARGET`, then `development`. `DBT_MSSQL_TARGET` is required only when a model selects MSSQL; `DBT_TARGET` is not a substitute. Resolution includes project/root dotenv files, with existing process environment taking precedence; see [environment loading](env.md#how-values-are-loaded).
+- Only active destinations are rendered, prepared and executed. An unused SQL Server output needs no credentials or adapter. An all-MSSQL project needs **no StarRocks profile output or connection**: set `DBT_MSSQL_TARGET` and explicitly route every applicable SQL model to `[mssql]`. Leaving a model unlisted still selects StarRocks.
+- Credentials, database, schema and TLS settings stay in `profiles.yml`; aliases, materializations and incremental strategies remain normal dbt configuration. See [SQL Server profile setup](env.md#native-sql-server-dbt-builds-optional) and [optional adapter installation](../getting-started.md#optional-native-sql-server-builds).
+
+**Migration:** `dbt_targets` is no longer accepted in `dagsterization.yml`; validation fails with migration guidance rather than silently ignoring it. Move its StarRocks output name to `DBT_TARGET` and its MSSQL output name to `DBT_MSSQL_TARGET` in `.env` or deployment environment variables, then remove the YAML field. Keep `model_destinations` in YAML.
+
+### Execution, lineage and failure semantics
+
+A dbt invocation uses one target. A model routed to both destinations has separate assets, checks, materializations and retry state; success on one does not imply success on the other. There is **no cross-database atomic success**, SQL translation, data copying or automatic input replication. Failed-only reexecution should select the failed destination variant, rather than rebuilding the successful one.
+
+You own SQL dialect compatibility, compatible materializations/incremental strategies, and the availability of inputs on each database. A `ref()` dependency must have a variant on the same destination, including materialized ancestors behind ephemeral models. Routing never silently adds upstream destinations or builds every ancestor. Use `source()` for user-managed input tables. Ephemeral models remain inline, without separate assets. Seeds, snapshots and dbt Python models are **not newly routed to MSSQL**; unsupported MSSQL dependencies on them are rejected.
+
+Existing logical model jobs and schedules keep their names and select the model's configured variants. `include_upstream` is still explicit and follows same-destination lineage. CLI-mode jobs also restrict each target's selection to its allowed models. In contrast, running **raw `dbt build` bypasses `dagsterization.yml` routing**; you must supply a safe target and selection yourself.
+
+Destination manifests and preparation artifacts are isolated by destination/target. When using `LUBAN_DBT_PREPARE_ON_LOAD=0` or CLI `--no-prepare`, supply matching prepared artifacts for every active destination; a stale/default manifest is not a substitute.
+
+### Automation and downstream consumers
+
+- Declarative startup/eager automation and materialization-event propagators support destination variants independently, following each destination's dependencies. They do not wait for the other destination to finish.
+- Built-in database-query source observers and their jobs/schedules remain **StarRocks-only**. MSSQL sources provide lineage only unless observed externally. Inherited `meta.luban.observe` metadata on MSSQL sources produces a warning because it cannot enable SQL Server polling; remove or make that metadata target-specific, or provide external observation. All-MSSQL projects create no StarRocks observation jobs/schedules.
+- Database-polling partition-change detectors remain **StarRocks-only**. Enabled detectors for MSSQL-only models are rejected; for models on both destinations, detectors select only StarRocks. Event propagators keep destination-specific cursors/run keys and select same-destination downstream assets. Mixed CLI jobs that cannot enforce destination filtering are rejected as sensor targets.
+- Existing `python_jobs` and `ssrs_reports` single-model consumers select StarRocks when both variants exist, otherwise the sole MSSQL variant. They **do not implicitly wait for both outputs**. This feature does not persist Python-callable results to SQL Server.
+- Existing dlt replication is separate and unchanged unless it overlaps a native MSSQL writer. Replication still requires a StarRocks upstream variant. A native build and replication may coexist for distinct tables, but two writers to the same SQL Server endpoint/database/schema/table are rejected, including alias/normalized-name collisions across different model names. Unresolved connection identity is not assumed safe.
+
+### CLI equivalent
+
+```bash
+dbt-dagsterizer meta destination --model finance_summary --destination mssql
+dbt-dagsterizer meta destination --model shared_dimension \
+  --destination starrocks --destination mssql
+dbt-dagsterizer meta validate --prepare
+```
+
+Repeat `--destination` to select both destinations; use `--destination starrocks` to restore a model to StarRocks-only. Configure deployment target names directly in `.env` or the process environment; this CLI manages model routing, not dotenv files. See the [`meta destination` reference](cli.md#meta-destination) for validation flags and [target-specific SQL example](dbt-models.md#sql-for-multiple-destinations) for dialect branching.
 
 ---
 
@@ -299,13 +368,13 @@ dbt-dagsterizer meta job \
 
 ### Asset Identity
 
-Auto-generated jobs use **relation-based AssetKeys** derived from dbt manifest metadata:
+Auto-generated jobs use destination-specific AssetKeys derived from dbt manifest metadata:
 
-- Format: `dbt/<database>/<schema>/<identifier>`
-- Empty components are omitted
-- Example: `dbt/warehouse/dwd/orders`
+- **StarRocks**: existing `dbt/<database>/<schema>/<identifier>` keys remain unchanged, including their legacy model-name-based identity rather than physical aliases. Example: `dbt/warehouse/dwd/orders`.
+- **MSSQL**: `dbt_mssql/<database>/<schema>/<alias>` uses the actual dbt relation identifier (the configured alias, or model name when no alias is set). Example: `dbt_mssql/warehouse/dbo/orders_report` for a model aliased to `orders_report`.
+- Empty components are omitted. Source dependencies and asset checks are namespaced consistently per destination.
 
-This ensures consistent asset identity across different code locations referencing the same physical table.
+A model built on both databases has two separate asset identities; its MSSQL materialization never marks the StarRocks asset as successful, or vice versa.
 
 ---
 
@@ -503,7 +572,7 @@ Partition change sensors handle **late arrivals** and **data updates** by detect
 
 ### Detectors
 
-Detectors monitor source tables for changes and trigger re-processing:
+Detectors query **StarRocks** source tables for changes and trigger re-processing. Enabled detectors cannot monitor MSSQL-only models; for a model on both destinations, only the StarRocks variant is targeted:
 
 ```yaml
 partition_change:
@@ -556,7 +625,7 @@ dbt-dagsterizer meta partition-change detector \
 
 ### Propagators
 
-Propagators trigger downstream jobs when upstream partitions materialize:
+Propagators trigger downstream jobs when upstream partitions materialize. Unlike database-polling detectors, these event-driven sensors support both destinations: they follow each variant's materialization events and select downstream assets on that same destination, with independent cursor/run-key state:
 
 ```yaml
 partition_change:
@@ -599,6 +668,8 @@ dbt-dagsterizer meta partition-change propagator \
 ## Replication
 
 Replication copies transformed dbt model data from StarRocks to Microsoft SQL Server using [dlt](https://dlthub.com) (Data Load Tool). It is an **optional** feature, disabled by default.
+
+This is separate from [native MSSQL dbt destinations](#dbt-destinations-optional): replication still requires a StarRocks upstream variant and does not require the dbt adapter extra. Existing behavior is unchanged unless a native MSSQL build overlaps its destination table. Two writers to the same SQL Server endpoint/database/schema/table are rejected; use distinct tables to combine the features.
 
 ### How it works
 
@@ -735,6 +806,8 @@ dbt-dagsterizer meta replication entry \
 
 SSRS reports trigger pre-configured SQL Server Reporting Services (SSRS) subscriptions after their upstream dbt models materialize. It is an **optional** feature; no reports are configured by default (`ssrs_reports: []`).
 
+When a model has both destination variants, the report depends on StarRocks; when it has only MSSQL, it depends on that variant. A report does not implicitly wait for both builds (or for replication).
+
 ### How it works
 
 1. Each entry in `ssrs_reports` gets a **report asset** (asset key `ssrs/<name>`) in the `reports` asset group
@@ -816,6 +889,8 @@ dbt-dagsterizer meta report-delete --name daily_sales
 ## Python Jobs
 
 Python jobs run an arbitrary Python callable from your code location after a dbt model materializes. It is an **optional** feature; no jobs are configured by default (`python_jobs: []`).
+
+For a model with both destination variants, the callable follows StarRocks; for an MSSQL-only model, it follows the sole MSSQL variant. It does not implicitly wait for both builds, and destination routing does not add persistence of Python-callable results.
 
 ### How it works
 

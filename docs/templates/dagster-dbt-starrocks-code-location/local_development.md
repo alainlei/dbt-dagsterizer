@@ -61,6 +61,30 @@ Validate connectivity:
 make check-db
 ```
 
+## Optional native SQL Server destination
+
+The generated profile defaults to StarRocks and includes an inactive [environment-backed SQL Server output](../../concepts/env.md#native-sql-server-dbt-builds-optional) with encryption and certificate validation enabled. Sample SQL remains StarRocks-oriented. To opt in, retain your `dbt-dagsterizer` version pin while adding its `[mssql]` extra, then `uv sync`. Install Microsoft ODBC Driver 18 for SQL Server in the runtime environment.
+
+Set deployment target names in `.env` and fill in the commented native SQL Server credentials:
+
+```dotenv
+DBT_TARGET=development
+DBT_MSSQL_TARGET=sqlserver_development
+```
+
+Declare [`model_destinations`](../../concepts/dagsterization-yml.md#dbt-destinations-optional) in `dagsterization.yml`:
+
+```yaml
+model_destinations:
+  finance_summary: [mssql]
+```
+
+The target setting alone does not activate MSSQL. Unused outputs are not rendered and need no credentials or adapter. Target resolution includes project/root dotenv files, with existing process environment taking precedence; see [environment loading](../../concepts/env.md#how-values-are-loaded).
+
+Supply compatible SQL and same-destination inputs, then run `uv run dbt-dagsterizer meta validate --prepare`. Review/update the managed `generate_schema_name` macro in older generated projects: its layer-schema logic must be limited to StarRocks, leaving SQL Server with dbt's default schema naming. Do not blindly overwrite user-customized macros or models.
+
+For an all-MSSQL project, route every SQL model to `[mssql]` and keep only the needed SQL Server output. Skip the StarRocks Docker, `make check-db`, and ODS demo/observation steps in this guide; they are not SQL Server prerequisites. Raw dbt/Make build commands do not apply `dagsterization.yml` routing. See [installation details](../../getting-started.md#optional-native-sql-server-builds) if using an isolated CLI environment.
+
 ## Observability (OpenTelemetry)
 
 The rendered code location initializes OpenTelemetry at process startup. Export is disabled unless you enable it via environment variables.

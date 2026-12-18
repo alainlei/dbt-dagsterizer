@@ -40,15 +40,23 @@ Some dbt configs (e.g. sources) use `env_var(...)`. To make CLI behavior match D
 - `<repo>/.env`
 - `dbt_project/.env`
 
-Existing process environment variables are not overridden.
+Existing process environment variables are not overridden. The CLI's dotenv merge gives `dbt_project/.env` precedence over the repository-root file; the generated entry point uses a different merge order, so avoid conflicting definitions (see [environment loading](env.md#how-values-are-loaded)).
 
-When `--prepare` is enabled, the CLI may run `dbt parse` to refresh `dbt_project/target/manifest.json`. It writes a sidecar file `dbt_project/target/.luban_manifest_inputs.json` so future runs can detect when a refresh is needed (for example dotenv mtime or dbt target changes).
+Deployment target names belong in `.env` or the process environment, not `dagsterization.yml`:
 
-Current refresh rules when `--prepare` is enabled:
+```dotenv
+DBT_TARGET=development
+DBT_MSSQL_TARGET=sqlserver_development
+```
 
-- Manifest missing
-- Dbt target changed
-- Dotenv inputs changed (dotenv paths changed, dotenv removed, or dotenv mtime increased)
+With [model destination routing](dagsterization-yml.md#dbt-destinations-optional), these select the StarRocks and SQL Server outputs in `profiles.yml`. `DBT_MSSQL_TARGET` is required only when a model selects MSSQL; setting it alone does not activate SQL Server. The old `dbt_targets` YAML field and `meta dbt-target` command are no longer supported.
+
+When `--prepare` is enabled, the CLI may run `dbt parse` for each active destination. Preparation does not build models. Artifact locations are:
+
+- Without `model_destinations`: `dbt_project/target/manifest.json` (legacy path).
+- With `model_destinations`: `dbt_project/target/dagsterizer/<destination>/<sanitized-target>-<hash>/manifest.json` for each active destination, with a separate `.luban_manifest_inputs.json` sidecar in each directory.
+
+Missing manifests/signatures, target changes and dotenv changes require refresh. Routed manifests also track project/profile content, routing and referenced environment values. With routing enabled, `meta validate --no-prepare` requires a matching, current manifest for every active destination; it never falls back to a legacy manifest or parses another target. Build invocations use their own isolated artifact paths.
 
 ## Orchestration file
 
@@ -70,7 +78,7 @@ dbt-dagsterizer project list-templates
 
 ### `project init`
 
-Renders a runnable Dagster + dbt (StarRocks) code-location repo using the embedded cookiecutter template.
+Renders a runnable Dagster + dbt code-location repo using the embedded cookiecutter template. StarRocks remains the default; generated profiles also include an inactive SQL Server output. Native SQL Server builds require the optional adapter extra, system ODBC driver, credentials and model routing described in [SQL Server setup](env.md#native-sql-server-dbt-builds-optional).
 
 ```bash
 dbt-dagsterizer project init \
@@ -138,7 +146,7 @@ Resource naming:
 
 ### `meta validate`
 
-Validates `dagsterization.yml` against `dbt_project/target/manifest.json`.
+Validates `dagsterization.yml` against the manifests for its active destinations, or the legacy manifest when model routing is absent. This checks model references, destination dependencies, profile adapter types and conflicting SQL Server writers; it does not execute model SQL or prove database connectivity.
 
 ```bash
 dbt-dagsterizer meta validate --prepare
@@ -146,7 +154,9 @@ dbt-dagsterizer meta validate --prepare
 
 Flags:
 
-- `--prepare/--no-prepare`: when enabled, runs `dbt parse` if the manifest is missing or stale.
+- `--dbt-project-dir`: dbt project directory (default `./dbt_project`).
+- `--path`: orchestration file relative to that directory, or an absolute path (default `dagsterization.yml`).
+- `--prepare/--no-prepare`: default `--prepare`; refresh missing or stale manifests. `--no-prepare` requires all active destination artifacts to be present and current.
 
 ### `meta init`
 
@@ -162,9 +172,31 @@ Flags:
 - `--force`: overwrite an existing file
 - `--parse`: run `dbt parse` after writing
 
+### `meta destination`
+
+Replaces the destination list for one dbt SQL model in `dagsterization.yml`. Set `DBT_TARGET` and, when selecting MSSQL, `DBT_MSSQL_TARGET` in `.env` or the process environment first; the CLI does not write deployment configuration.
+
+```bash
+dbt-dagsterizer meta destination --model finance_summary --destination mssql
+dbt-dagsterizer meta destination --model shared_dimension \
+  --destination starrocks --destination mssql
+dbt-dagsterizer meta validate --prepare
+```
+
+Flags:
+
+- `--model`: required logical dbt SQL model name, not its physical alias.
+- `--destination`: required `starrocks` or `mssql`; repeat once per destination to build on both. Duplicates are rejected.
+- `--dbt-project-dir`: default `./dbt_project`.
+- `--path`: default `dagsterization.yml`; relative paths are resolved from the dbt project directory.
+- `--prepare/--no-prepare`: default `--prepare`; validate against refreshed destination manifests before saving. With `--no-prepare`, missing artifacts permit structure-only saves, but known profile/configuration errors still fail. Run `meta validate --prepare` before loading definitions.
+- `--parse/--no-parse`: default `--no-parse`; `--parse` prepares the configured destinations after saving, even if the save used `--no-prepare`.
+
+A later call replaces, rather than appends to, that model's destinations. Use `--destination starrocks` to restore StarRocks-only behavior; unlisted models also default to StarRocks. Same-destination `ref()` ancestors must be routed appropriately. Both creates separate assets/builds with independent success and retry state, not data replication. See [destination constraints](dagsterization-yml.md#dbt-destinations-optional).
+
 ### `meta job`
 
-Creates/updates a grouped asset job in `dagsterization.yml`.
+Creates/updates a grouped asset job in `dagsterization.yml`. Logical model selection includes every configured destination variant; `include_upstream` follows each variant's own lineage.
 
 ```bash
 dbt-dagsterizer meta job \
@@ -182,7 +214,7 @@ Selection:
 Flags:
 
 - `--partitions`: `daily|hourly|monthly|unpartitioned|none` (`none` leaves the job's partitions unset)
-- `--prepare`: only used when selecting by `--tag` (needs the manifest)
+- `--prepare/--no-prepare`: controls manifest preparation for model discovery and candidate validation; `--tag` uses the active destination manifests even with `--no-prepare`.
 - `--parse`: run `dbt parse` after writing
 
 ### `meta schedule`
@@ -478,11 +510,11 @@ Template selection:
 
 ## Why `--parse` exists
 
-Dagster reads orchestration intent from the dbt manifest. If you update YAML but do not rebuild `target/manifest.json`, Dagster will not see the change. `--parse` updates the manifest immediately.
+Dagster combines orchestration intent from `dagsterization.yml` with model metadata from dbt manifests. `--parse` explicitly prepares manifests after a CLI mutation: all active destinations when routing is configured, otherwise the legacy target. Updating orchestration YAML is not itself a dbt model build; reload the code location to apply definition changes, and refresh routed artifacts when their input signatures change.
 
 ## Asset identity and grouping notes
 
-- Auto-generated dbt asset jobs now select assets by relation-based AssetKeys: `dbt/<database>/<schema>/<identifier>` (empty components are omitted).
-- This keeps job selection stable across code locations that point at the same physical relation.
+- StarRocks retains its existing AssetKeys: `dbt/<database>/<schema>/<identifier-or-name>` (empty components are omitted); physical model aliases do not change legacy StarRocks keys.
+- MSSQL uses `dbt_mssql/<database>/<schema>/<alias-or-name>`, reflecting the actual dbt model alias. Jobs select all configured variants for a logical model; failed-only retries can select just the failed destination.
 - Dagster group names for dbt models are derived from the first folder under `models/`.
 - Manual/custom Python specs are an escape hatch and are intentionally discouraged because they can be tricky to keep backward compatible as features evolve. If you must use them, legacy model-name-only job/propagation definitions are upgraded to relation-based keys at runtime when possible.

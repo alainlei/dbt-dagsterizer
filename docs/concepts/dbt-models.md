@@ -1,10 +1,43 @@
 # dbt Model SQL Files Guide
 
-This document explains the structure, conventions, and patterns used in dbt model SQL files within a dbt-dagsterizer project targeting StarRocks.
+This document explains the structure, conventions, and patterns used in dbt model SQL files within a dbt-dagsterizer project. StarRocks is the default; SQL models can also build natively on SQL Server or independently on both. The layered and incremental examples below remain StarRocks-specific unless stated otherwise.
 
 ## Overview
 
 dbt models are SQL files that define transformations in your data pipeline. In this project, models follow a layered architecture and integrate with Dagster for partitioned execution.
+
+## SQL for multiple destinations
+
+Configure profile output names through `DBT_TARGET` and `DBT_MSSQL_TARGET` in `.env`, then select databases per model in [model_destinations](dagsterization-yml.md#dbt-destinations-optional). Target routing does not translate SQL or copy source data. Use dbt's **adapter type** (`starrocks` or `sqlserver`), not the orchestration label `mssql`, when branching SQL.
+
+For example, `models/order_month.sql` can use different month-start expressions on each database:
+
+```sql
+{{ config(materialized='table') }}
+
+select
+  {% if target.type == 'starrocks' %}
+    cast(date_trunc('month', cast(order_date as datetime)) as date)
+  {% elif target.type == 'sqlserver' %}
+    datefromparts(year(order_date), month(order_date), 1)
+  {% else %}
+    {{ exceptions.raise_compiler_error('Unsupported adapter: ' ~ target.type) }}
+  {% endif %} as order_month
+from (
+  select cast('2026-01-15' as date) as order_date
+) as input_dates
+```
+
+Route this model in `dagsterization.yml`:
+
+```yaml
+model_destinations:
+  order_month: [starrocks, mssql]
+```
+
+Both branches are intended to return `2026-01-01`; test actual execution only against disposable databases. See the [two-destination profile and environment example](env.md#native-sql-server-dbt-builds-optional). Any upstream `ref()` model must also have the corresponding destination variant; `source()` inputs must already exist on each database.
+
+Keep adapter-specific materializations and incremental settings conditional too: StarRocks `table_type`, `keys` and incremental strategies are not portable SQL Server configuration. The managed `generate_schema_name` macro applies StarRocks layer rules only on StarRocks; SQL Server uses dbt's default schema naming.
 
 ## File Structure
 

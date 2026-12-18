@@ -1,6 +1,6 @@
 # Template usage guide (Dagster + dbt + StarRocks)
 
-This template renders a Dagster code location that orchestrates a dbt project on StarRocks.
+This template renders a Dagster code location that orchestrates a dbt project on StarRocks by default, with optional native SQL Server builds selected per SQL model. See [destination setup](local_development.md#optional-native-sql-server-destination).
 
 If you are developing the template itself, the template source is embedded in `dbt-dagsterizer` under `dbt_dagsterizer/project_templates/`.
 
@@ -13,7 +13,7 @@ If you are developing the template itself, the template source is embedded in `d
 
 Notes:
 
-- On startup, Dagster ensures `dbt_project/target/manifest.json` exists by running `dbt parse` if needed (and runs `dbt deps` when `packages.yml` contains packages). Control this via `LUBAN_DBT_PREPARE_ON_LOAD` (defaults to `1`).
+- On startup, Dagster prepares missing/stale dbt manifests with `dbt parse` (and runs `dbt deps` when needed). Without destination routing, the manifest stays at `dbt_project/target/manifest.json`; routed projects use separate destination/target directories under `target/dagsterizer/`. Control preparation via `LUBAN_DBT_PREPARE_ON_LOAD` (default `1`); disabling it requires matching prepared artifacts for all active destinations.
 - The daily partitions start date is controlled by `DAGSTER_DAILY_PARTITIONS_START_DATE` and must be set when using daily partitions. Monthly partitions use `DAGSTER_MONTHLY_PARTITIONS_START_DATE` (format `YYYY-MM-DD`), and hourly partitions use `DAGSTER_HOURLY_PARTITIONS_START_DATE`.
 - The dbt models in this template expect to run in Dagster partitioned mode and will fail fast at execution time if required dbt vars are missing.
 - For partitioned runs, Dagster passes dbt variables `min_date`/`max_date` and `min_datetime`/`max_datetime` based on the partition time window.
@@ -22,7 +22,7 @@ Notes:
 
 ## How automation works
 
-The template uses observable source assets to detect changes in ODS tables, and automation conditions to trigger downstream dbt models.
+The template uses observable source assets to detect changes in StarRocks ODS tables, and automation conditions to trigger downstream dbt models. Built-in source polling and database partition-change detectors remain StarRocks-only; SQL Server sources provide lineage without polling. Destination-specific materialization-event propagation and eager automation follow each variant's own dependencies (see [automation boundaries](../../concepts/dagsterization-yml.md#automation-and-downstream-consumers)).
 
 ### 1) Observe ODS tables (data version)
 
@@ -96,6 +96,6 @@ You can change this behavior via `LUBAN_PARTITION_CHANGE_PROPAGATOR_MODE`:
 
 ## Configuration
 
-Orchestration intent is declared in `dbt_project/dagsterization.yml` and combined with dbt metadata discovered from `manifest.json`.
+Orchestration intent, including `model_destinations`, is declared in `dbt_project/dagsterization.yml` and combined with metadata from the active dbt manifests. Deployment output names (`DBT_TARGET` and `DBT_MSSQL_TARGET`) and connection values belong in `.env` or injected environment variables, not in YAML. The generated profile keeps StarRocks as default and includes an inactive, encrypted SQL Server output.
 
-See `developer_workflow.md` for the supported `dagsterization.yml` schema and developer workflow.
+See [environment/profile configuration](../../concepts/env.md#native-sql-server-dbt-builds-optional) and [developer workflow](developer_workflow.md).

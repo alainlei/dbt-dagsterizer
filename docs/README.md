@@ -8,6 +8,7 @@ This directory contains developer-facing documentation for `dbt-dagsterizer`.
 - Concepts overview: [concepts/overview.md](concepts/overview.md)
 - CLI reference: [concepts/cli.md](concepts/cli.md)
 - Environment configuration (`.env`): [concepts/env.md](concepts/env.md)
+- StarRocks / SQL Server model destinations: [routing and migration](concepts/dagsterization-yml.md#dbt-destinations-optional), [profile setup](concepts/env.md#native-sql-server-dbt-builds-optional), [target-specific SQL](concepts/dbt-models.md#sql-for-multiple-destinations)
 - Execution model and env propagation: [concepts/execution-model.md](concepts/execution-model.md)
 - Observability (OpenTelemetry + Elastic APM): [observability.md](observability.md)
 - `sources.yml` `meta.luban` reference: [concepts/sources-yml.md](concepts/sources-yml.md)

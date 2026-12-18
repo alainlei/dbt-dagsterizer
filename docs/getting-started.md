@@ -26,6 +26,51 @@ Use this for bootstrapping a repo from the embedded template (`project init`), m
 
 If your Dagster code location imports `dbt_dagsterizer` (for example `from dbt_dagsterizer.api import build_definitions`), then `dbt-dagsterizer` must be installed in that project’s environment (for example via the project’s `pyproject.toml` dependencies). Installing the CLI tool alone is not sufficient for runtime imports.
 
+### Optional native SQL Server builds
+
+StarRocks remains the default. To execute dbt SQL models directly on SQL Server, opt in to the adapter extra in your **code-location runtime**:
+
+```bash
+uv add "dbt-dagsterizer[mssql]"
+```
+
+For an already pinned generated project, retain its version pin and add `[mssql]` to the existing `dbt-dagsterizer` dependency, then run `uv sync`. Do not change the default dependencies or install the adapter's latest version separately. The extra uses `dbt-sqlserver>=1.11.3,<1.12`, compatible with the `dbt-core<1.12` requirement of `dagster-dbt 0.29.11`; adapter 1.12 is not compatible with that requirement.
+
+If using the isolated CLI to prepare SQL Server manifests, install the extra there too (this does not install it in the code-location environment):
+
+```bash
+uv tool install "dbt-dagsterizer[mssql]"
+```
+
+Alternatively, run `uv run dbt-dagsterizer ...` from the code-location project so CLI preparation uses that project's installed adapter.
+
+Install **Microsoft ODBC Driver 18 for SQL Server** in each manifest-preparation/runtime environment, including containers; Python package installation alone does not provide it. Generated profiles include an optional [`type: sqlserver` output](concepts/env.md#native-sql-server-dbt-builds-optional) with environment-backed credentials, `encrypt: true` and `trust_cert: false`. Select deployment targets in `.env` or the process environment:
+
+```dotenv
+DBT_TARGET=development
+DBT_MSSQL_TARGET=sqlserver_development
+```
+
+Then opt models in through [`model_destinations`](concepts/dagsterization-yml.md#dbt-destinations-optional) in `dagsterization.yml`:
+
+```yaml
+model_destinations:
+  finance_summary: [mssql]
+  shared_dimension: [starrocks, mssql]
+```
+
+The equivalent [routing CLI](concepts/cli.md#meta-destination) is:
+
+```bash
+dbt-dagsterizer meta destination --model shared_dimension \
+  --destination starrocks --destination mssql
+dbt-dagsterizer meta validate --prepare
+```
+
+For older configuration, move output names from `dbt_targets` to `DBT_TARGET` and `DBT_MSSQL_TARGET`, then remove the YAML field; it is no longer accepted. There is no `meta dbt-target` command. Restart the code location after changing its environment, and prepare matching destination artifacts before using `--no-prepare`. Existing profiles are not rewritten; add the [SQL Server output](concepts/env.md#native-sql-server-dbt-builds-optional) and review [target-specific SQL](concepts/dbt-models.md#sql-for-multiple-destinations) as needed.
+
+Generated projects remain StarRocks-only until you opt in: the SQL Server output and target setting alone do not activate routing or install the optional adapter. Unused destination outputs are not rendered, so StarRocks-only projects need no MSSQL credentials or adapter. Target resolution includes project/root dotenv files with existing process environment taking precedence; see [environment loading](concepts/env.md#how-values-are-loaded). MSSQL-only models build natively without a StarRocks intermediate; selecting both creates independent assets/builds, not a copy or atomic transaction. You supply compatible SQL and inputs. Existing dlt replication remains a separate feature and does not require this dbt adapter extra.
+
 ### Developing this repository
 
 If you are developing in this repository:

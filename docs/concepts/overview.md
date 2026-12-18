@@ -12,13 +12,13 @@
 
 ### Manifest-driven
 
-The dbt manifest (`dbt_project/target/manifest.json`) is the stable interface between dbt and Dagster.
+The dbt manifest is the interface between dbt and Dagster. Legacy projects use `dbt_project/target/manifest.json`; projects with `model_destinations` use separate prepared manifests under `target/dagsterizer/<destination>/<sanitized-target>-<hash>/` for each active destination.
 
-Dagster asset identity is derived from dbt relation metadata in the manifest:
+Dagster asset identity is derived from destination-specific dbt metadata (empty components are omitted):
 
-- AssetKey format: `dbt/<database>/<schema>/<identifier>` (empty components are omitted)
-- Goal: keep asset identity stable across code locations that reference the same physical table/view
-- Impact: auto-generated jobs and partition-change propagation specs follow relation-based keys automatically
+- StarRocks retains existing keys: `dbt/<database>/<schema>/<identifier-or-name>`. Model aliases do not change legacy StarRocks identity.
+- SQL Server uses `dbt_mssql/<database>/<schema>/<alias-or-name>`, with the physical dbt alias.
+- Auto-generated jobs and partition-change propagation specs select the corresponding destination-specific keys.
 
 Dagster model grouping is also derived from manifest-backed metadata:
 
@@ -32,6 +32,14 @@ Orchestration intent is stored in a single, reviewable YAML file:
 - `dbt_project/dagsterization.yml`
 
 This file is not a dbt schema YAML and is intentionally kept outside `dbt_project/models/` so dbt will not parse it.
+
+### Database destinations and deployment settings
+
+SQL models default to StarRocks. Set `model_destinations` in `dagsterization.yml` to select `starrocks`, `mssql`, or both per model. Selecting both produces independent native dbt builds and destination-specific assets, checks and retries; it does not copy tables or provide a cross-database transaction.
+
+Profile output names belong in `.env` or deployment environment variables: `DBT_TARGET` for StarRocks and `DBT_MSSQL_TARGET` for SQL Server. The latter is needed only when MSSQL is selected; unused outputs require no credentials or optional adapter. The removed `dbt_targets` YAML field is rejected with migration guidance. See [routing](dagsterization-yml.md#dbt-destinations-optional), [connection setup](env.md#native-sql-server-dbt-builds-optional) and [target-specific SQL](dbt-models.md#sql-for-multiple-destinations).
+
+Built-in database source polling and partition-change detectors remain StarRocks-only. SQL Server sources provide lineage, while destination-specific materialization events can drive downstream automation. Existing dlt replication is a separate StarRocks-to-SQL Server copy path.
 
 ### Always-loadable definitions
 

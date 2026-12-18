@@ -11,6 +11,14 @@ Notes:
 - Rendered projects do not ship template documentation; their `README.md` links back to this directory.
 - Rendered projects include basic OpenTelemetry bootstrap; export is controlled by `OTEL_*` environment variables.
 
+## Database destinations
+
+StarRocks remains the default. The generated `profiles.yml` also includes `sqlserver_development` (`type: sqlserver`) with environment-backed credentials, encryption and certificate validation enabled. It stays inactive until a SQL model selects MSSQL.
+
+Keep profile output names in `.env` (`DBT_TARGET=development`, `DBT_MSSQL_TARGET=sqlserver_development`) and per-model routing in `dagsterization.yml` (`model_destinations`). Native SQL Server builds require the optional `dbt-dagsterizer[mssql]` extra and Microsoft ODBC Driver 18; default installations are unchanged. Both destinations produce independent builds/assets, not replication.
+
+See [local setup](local_development.md#optional-native-sql-server-destination), [profile/environment examples](../../concepts/env.md#native-sql-server-dbt-builds-optional), and [routing/migration guidance](../../concepts/dagsterization-yml.md#dbt-destinations-optional).
+
 ## GitOps (Luban CI)
 
 In Luban CI, Dagster code location GitOps templates typically inject OTEL settings via a `dagster-observability` ConfigMap. Export is disabled unless you set:

@@ -32,8 +32,8 @@ In PowerShell, use `Copy-Item .env.example .env` instead. The template's `make s
 
 Before starting:
 
-1. Set the StarRocks connection and database names for your environment.
-2. Choose `DBT_TARGET` matching an output in `dbt_project/profiles.yml`.
+1. Set the connection and database names for each active destination. StarRocks is the default; an all-MSSQL project does not need a StarRocks connection or profile output.
+2. Choose `DBT_TARGET` matching a StarRocks output in `dbt_project/profiles.yml`; set `DBT_MSSQL_TARGET` to a SQL Server output when routing models to MSSQL. These deployment settings belong in `.env` or the process environment, not `dagsterization.yml`.
 3. Set start dates for the partition types your project uses.
 4. Set `DAGSTER_HOME` to an existing **absolute** local directory if using a persistent local Dagster instance, for example `D:/projects/my-code-location/dagster_home` on Windows. Do not leave it as an empty assignment when relying on a launcher default; remove the assignment instead.
 5. Enable SQL Server, SSRS, or telemetry settings only when needed.
@@ -63,7 +63,7 @@ The dbt-dagsterizer dotenv helper used for manifest preparation merges the two f
 2. `dbt_project/.env`.
 3. Repository-root `.env`.
 
-The previous process environment is restored after the operation. Explicit CLI/API arguments for paths or targets are separate from this dotenv merge.
+Destination target resolution uses this effective environment too, including when the generated entry point has not loaded `.env` first. Both `DBT_TARGET` and `DBT_MSSQL_TARGET` honor existing process values over dotenv values. The previous process environment is restored after the operation. Explicit CLI/API arguments for paths or targets are separate from this dotenv merge.
 
 **Avoid defining the same key differently in both files.** Their precedence differs between the generated entry point and CLI preparation. Prefer a single root `.env`, or supply authoritative values through the process environment.
 
@@ -107,14 +107,17 @@ The following tables cover the generated `.env.example`. Values labelled “temp
 | `DAGSTER_WEBSERVER_PORT` | `3000` | Intended local webserver port; the same launcher caveat applies. |
 | `DAGSTER_HOME` | Empty | Dagster instance directory. Use an existing absolute path for persistent local instance configuration/storage. |
 | `DAGSTER_MAX_CONCURRENT_RUNS` | `2` | Maximum concurrent runs for the template's queued run coordinator. Required when using its `dagster_home/dagster.yaml`, which references this variable directly. Not dbt thread concurrency. |
-| `DBT_TARGET` | Selected at project generation | dbt profile output: the template provides `development`, `sandbox`, and `production`. Selecting a target does not by itself rewrite explicitly configured database names. |
+| `DBT_TARGET` | Selected at project generation | StarRocks profile output. It does not route models to MSSQL or rewrite configured database names. |
+| `DBT_MSSQL_TARGET` | Generated SQL Server output | SQL Server profile output; required only when `model_destinations` selects MSSQL. Setting it alone does not activate MSSQL. |
 | `DBT_THREADS` | `4` | dbt execution threads. If omitted, the template profile defaults to `4` for development/sandbox and `8` for production. |
 | `DBT_PROJECT_DIR` | `./dbt_project` | Directory containing `dbt_project.yml` for environment-based discovery and Make commands; see the explicit-path caveat above. |
 | `DBT_PROFILES_DIR` | `./dbt_project` | Directory containing `profiles.yml`, not the file itself; same explicit-path caveat. |
 | `LUBAN_REPO_ROOT` | Empty | Optional repository-root override for library path discovery. Relative project/profile paths resolved by the library use this root. Prefer an absolute path when setting it. |
 | `LUBAN_DBT_PREPARE_ON_LOAD` | `1` | Enables automatic manifest preparation on definition load when the manifest is missing or stale according to manifest-input checks. Accepted enabled values are `1`, `true`, and `yes`; use `0` to disable and prepare artifacts separately. |
 
-The dbt resource's target fallback is `DBT_TARGET`, then `LUBAN_DEFAULT_DBT_TARGET` (set from the generated entry point's `default_dbt_target` argument), then `development`.
+The StarRocks target precedence is `DBT_TARGET`, then `LUBAN_DEFAULT_DBT_TARGET` (set from the generated entry point's `default_dbt_target` argument), then `development`. MSSQL requires `DBT_MSSQL_TARGET` only when selected by `model_destinations`. Only active destinations have their profile outputs rendered and need connection settings/adapters; an all-MSSQL project does not require a StarRocks target. With routing enabled, prepared manifests must match each active destination/target, including when preparation is disabled.
+
+The old `dbt_targets` YAML field is rejected with migration guidance. Move its output names to `DBT_TARGET` and `DBT_MSSQL_TARGET` in `.env` or the process environment, remove the field, and retain `model_destinations` in YAML.
 
 ### StarRocks
 
@@ -146,8 +149,8 @@ Generated layer names follow `[namespace_]package_name_<layer>_<env>`, where the
 | `DAGSTER_MONTHLY_PARTITIONS_START_DATE` | Required for monthly partitions; example `2026-03-01` | Earliest monthly partition start. Use `YYYY-MM-01` for a month boundary. |
 | `LUBAN_PARTITION_CHANGE_PROPAGATOR_MODE` | `sensor` | `sensor` uses partition-change propagation sensors. `eager` disables those sensors and relies on Dagster automation for eligible models that opt in; it does not automatically opt every model into automation. |
 | `LUBAN_PARTITION_CHANGE_PROPAGATOR_CATCHUP_DAYS` | `0` | Non-negative days of upstream materialization history to replay when a propagation sensor has no cursor. `0` disables historical catch-up. Changing it does not reset an existing cursor. |
-| `LUBAN_OBSERVE_SOURCES_CRON` | `*/5 * * * *` | Cron shared by source observation batch schedules; every five minutes by default. |
-| `LUBAN_OBSERVE_SOURCES_BATCH_SIZE` | `5` | Maximum source assets per observation job. Must be a positive integer; smaller batches limit the number observed in each run. |
+| `LUBAN_OBSERVE_SOURCES_CRON` | `*/5 * * * *` | Cron shared by StarRocks source observation batch schedules; every five minutes by default. Does not enable MSSQL polling. |
+| `LUBAN_OBSERVE_SOURCES_BATCH_SIZE` | `5` | Maximum StarRocks source assets per observation job. Must be a positive integer; smaller batches limit the number observed in each run. |
 
 Partition timezone and observation schedule timezone come from the top-level `timezone` in `dagsterization.yml`. The template currently includes an offset in its hourly example (`2026-03-01-00:00+08:00`); the library does not customize Dagster's hourly string format, so use the offset-free format above and configure the timezone separately.
 
@@ -171,6 +174,70 @@ Export is disabled by default. Enable it only when an OTLP collector is availabl
 | `LUBAN_OTEL_DBT_RUN_RESULTS_MIN_SECONDS` | `0` | Minimum duration in seconds for slow-node selection. |
 
 See [Observability](../observability.md) for exporter setup and additional instrumentation options.
+
+### Native SQL Server dbt builds (optional)
+
+Install the optional `dbt-dagsterizer[mssql]` extra in the environments that prepare manifests and execute dbt (see [installation](../getting-started.md#optional-native-sql-server-builds)). Install **Microsoft ODBC Driver 18 for SQL Server** on each such machine/container; the Python extra does not install the system driver. Linux also needs the ODBC driver manager/runtime libraries required by that driver and `pyodbc`.
+
+Generated `profiles.yml` includes an optional SQL Server output alongside the existing StarRocks outputs; its top-level default target remains StarRocks. The SQL Server output uses `type: sqlserver`, hardcoded `ODBC Driver 18 for SQL Server`, `encrypt: true`, `trust_cert: false`, and the existing `DBT_THREADS` setting (default `4`). Older projects can add an equivalent output referencing the variables below without replacing their StarRocks outputs or changing the default target.
+
+For an existing project, add `sqlserver_development` under its profile's existing `outputs` mapping. The following minimal two-destination example uses profile name `demo`; match that name to `profile:` in `dbt_project.yml`, preserve your existing StarRocks settings, and do not replace customized outputs:
+
+```yaml
+demo:
+  target: "{{ env_var('DBT_TARGET', 'development') }}"
+  outputs:
+    development:
+      type: starrocks
+      host: "{{ env_var('STARROCKS_HOST', 'localhost') }}"
+      port: "{{ env_var('STARROCKS_PORT', '9030') | as_number }}"
+      username: "{{ env_var('STARROCKS_USER', 'root') }}"
+      password: "{{ env_var('STARROCKS_PASSWORD', '') }}"
+      dbname: "{{ env_var('STARROCKS_DB', 'dbt') }}"
+      schema: "{{ env_var('STARROCKS_DB', 'dbt') }}"
+      threads: "{{ env_var('DBT_THREADS', '4') | as_number }}"
+    sqlserver_development:
+      type: sqlserver
+      driver: "ODBC Driver 18 for SQL Server"
+      server: "{{ env_var('DBT_MSSQL_HOST') }}"
+      port: "{{ env_var('DBT_MSSQL_PORT', '1433') | as_number }}"
+      database: "{{ env_var('DBT_MSSQL_DATABASE') }}"
+      schema: "{{ env_var('DBT_MSSQL_SCHEMA', 'dbo') }}"
+      user: "{{ env_var('DBT_MSSQL_USER') }}"
+      password: "{{ env_var('DBT_ENV_SECRET_MSSQL_PASSWORD') }}"
+      encrypt: true
+      trust_cert: false
+      threads: "{{ env_var('DBT_THREADS', '4') | as_number }}"
+```
+
+Choose deployment target names and connection settings in your local ignored `.env` or through deployment secret injection:
+
+```dotenv
+DBT_TARGET=development
+DBT_MSSQL_TARGET=sqlserver_development
+# Uncomment/fill credentials only when MSSQL is selected.
+# DBT_MSSQL_HOST=
+# DBT_MSSQL_PORT=1433
+# DBT_MSSQL_DATABASE=
+# DBT_MSSQL_SCHEMA=dbo
+# DBT_MSSQL_USER=
+# DBT_ENV_SECRET_MSSQL_PASSWORD=
+```
+
+The native output maps `DBT_MSSQL_HOST` to `server`, `DBT_MSSQL_DATABASE` to `database`, and `DBT_MSSQL_USER` to `user`, all required when the output is selected. Its port defaults to `1433` and schema to `dbo`. The password uses dbt's secret-variable prefix for log scrubbing; do not print it or put it in orchestration YAML. Use a least-privilege account with permissions to build models in the intended database/schema. With `encrypt: true` and `trust_cert: false`, SQL Server must present a certificate trusted by the client and valid for the configured server name; fix certificate trust rather than disabling validation.
+
+Setting `DBT_MSSQL_TARGET` alone does not activate SQL Server. Unused destination outputs are not rendered, so StarRocks-only projects need neither MSSQL credentials nor its optional adapter. Activate SQL Server through routing in `dagsterization.yml`:
+
+```yaml
+model_destinations:
+  finance_summary: [mssql]
+```
+
+If `finance_summary` is the only SQL model, this needs no StarRocks target or connection. For multiple models, route each to MSSQL as appropriate; unlisted models still default to StarRocks. Keep `DBT_TARGET` for StarRocks and use `DBT_MSSQL_TARGET` for SQL Server. For raw dbt commands, explicitly choose the SQL Server output with `--target` and remember that raw `dbt build` ignores orchestration routing.
+
+The template's managed `generate_schema_name` macro applies its layer/database rules only to `target.type == 'starrocks'`. SQL Server uses dbt's default: `target.schema` without a custom schema, or `<target.schema>_<trimmed_custom_schema>` with one (for example, `dbo_reporting`). Explicit model schema configuration is not discarded or translated. Existing projects must review/update their managed macro when adopting MSSQL; review any user overrides and StarRocks-specific SQL/configuration yourself. No user models or default profiles are rewritten.
+
+These profile credentials are independent of the `SQLSERVER_*` replication resource and `SSRS_DB_*` SSRS resource. You may deliberately reference the same environment values in a profile, but configuring one connection does not enable or configure the others. Built-in database polling remains StarRocks-only; MSSQL source lineage and destination-specific event automation are described in [dbt destinations](dagsterization-yml.md#dbt-destinations-optional).
 
 ### SQL Server replication (optional)
 
@@ -209,7 +276,7 @@ The account needs access to the subscription lookup tables and permission to sta
 - `LUBAN_RUN_ENV_CONFIGMAP` and `LUBAN_RUN_ENV_SECRET` are additional deployment variables naming the ConfigMap/Secret to inject into run pods. See [Execution model and env propagation](execution-model.md).
 - `dbt-dagsterizer project gen-gitops-env` generates local ConfigMap/Secret manifests from `.env`. It excludes `OTEL_*` settings and writes empty Secret placeholders for `STARROCKS_PASSWORD` and `SSRS_DB_PASSWORD`, rather than copying their values. Supply those secrets through your deployment workflow. See the [CLI reference](cli.md#project-gen-gitops-env).
 
-**GitOps export warning:** the generator is not a general-purpose secret classifier. It currently does not exclude `SQLSERVER_PASSWORD` or arbitrary custom secret keys from ConfigMap output. Use a sanitized input file without those secrets, and inject them separately through a Secret. Review generated manifests before sharing or applying them; a Kubernetes Secret manifest is not itself encrypted.
+**GitOps export warning:** the generator is not a general-purpose secret classifier. It currently does not exclude `SQLSERVER_PASSWORD`, the native profile's `DBT_ENV_SECRET_MSSQL_PASSWORD`, or arbitrary custom secret keys from ConfigMap output. dbt's secret-variable prefix does not protect this export path. Use a sanitized input file without those secrets, and inject them separately through a Secret. Review generated manifests before sharing or applying them; a Kubernetes Secret manifest is not itself encrypted.
 
 ## Applying changes and troubleshooting
 
@@ -219,10 +286,10 @@ Restart the code-location process after changing `.env`: values already loaded i
 | --- | --- |
 | An edited value has no effect | An existing environment value may win; check duplicate keys in both dotenv files, the launcher used, and whether the process was restarted. |
 | A numeric setting fails to parse | Remove inline comments, empty assignments, or quotes preserved by a different loader. |
-| dbt selects the wrong database | Check `DBT_TARGET`, all `STARROCKS_*_DB` values, and the actual `env_var(...)` references in the profile/models. Refresh the manifest after target/schema changes. |
+| dbt selects the wrong database | Check `DBT_TARGET`, `DBT_MSSQL_TARGET`, `model_destinations`, and the actual `env_var(...)` references in each selected profile/model. Existing process values override dotenv values. Refresh destination-specific manifests after target/schema changes. |
 | Partition definitions fail to load | Set the required start date for each enabled partition type; use the documented hourly format and YAML timezone. |
 | CLI and Dagster disagree | Avoid conflicting root/nested `.env` values; their dotenv merge orders differ. |
 | Sensors connect but job runs fail | Ensure run pods receive the same required connection settings and secrets as the code location. |
-| SQL Server driver is not found | Install the named ODBC driver in the environment that executes replication. |
+| SQL Server driver is not found | Install the named system ODBC driver in every environment that prepares or runs native SQL Server dbt builds, or executes replication. Installing the Python adapter/extra alone is insufficient. |
 
 For CLI operations, `--prepare` can refresh a missing or stale manifest when supported; dotenv changes and target changes are inputs to that refresh. See [CLI environment handling](cli.md#environment) for details.
