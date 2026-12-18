@@ -1,4 +1,5 @@
 from ..assets.dbt.translator import relation_asset_key_path
+from ..dbt import destinations
 from ..dbt.manifest import iter_models, load_manifest
 
 
@@ -15,6 +16,10 @@ def _build_model_relation_index() -> dict[str, list[str]]:
 
 
 def _normalize_manual_propagation_specs(specs: list[dict]) -> list[dict]:
+    if destinations.is_destination_routing_enabled():
+        from .partition_change.propagator.factory import expand_destination_propagation_specs
+
+        return expand_destination_propagation_specs(specs)
     model_relations = _build_model_relation_index()
     normalized_specs: list[dict] = []
 

@@ -7,6 +7,11 @@ from ...resources.dbt import get_dbt_profiles_dir, get_dbt_project_dir
 
 
 def prepare_manifest_if_missing() -> None:
+    from ...dbt.destinations import get_destination_catalog, is_destination_routing_enabled
+
+    if is_destination_routing_enabled():
+        get_destination_catalog()
+        return
     enabled = os.getenv("LUBAN_DBT_PREPARE_ON_LOAD", "1").strip().lower() in {"1", "true", "yes"}
     if not enabled:
         return

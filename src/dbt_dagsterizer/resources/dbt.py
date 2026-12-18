@@ -84,8 +84,17 @@ def get_dbt_profiles_dir() -> Path:
     return resolved
 
 
-def make_dbt_resource() -> DbtCliResource:
+def make_dbt_resource(*, destination: str | None = None) -> DbtCliResource:
+    from ..dbt.destinations import get_destination_catalog, is_destination_routing_enabled
+
     target = os.getenv("DBT_TARGET") or os.getenv("LUBAN_DEFAULT_DBT_TARGET") or "development"
+    if is_destination_routing_enabled():
+        bindings = get_destination_catalog().bindings
+        binding = bindings.get(destination or "starrocks")
+        if binding is None and destination is None:
+            binding = next(iter(bindings.values()), None)
+        if binding is not None:
+            target = binding.target
 
     return DbtCliResource(
         project_dir=str(get_dbt_project_dir()),

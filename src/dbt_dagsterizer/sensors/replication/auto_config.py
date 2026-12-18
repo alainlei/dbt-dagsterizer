@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from ...assets.dbt.translator import relation_asset_key_path
+from ...assets.replication.auto_config import starrocks_replication_source
+from ...dbt import destinations
 from ...dbt.manifest import iter_models, load_manifest
 from ...orchestration_config import (
     default_orchestration_path,
@@ -45,12 +47,17 @@ def build_auto_replication_trigger_specs() -> list[dict]:
     if not idx.replication_enabled:
         return []
 
-    manifest = load_manifest()
     model_relation_map: dict[str, list[str]] = {}
-    for m in iter_models(manifest):
-        model_relation_map[m.name] = relation_asset_key_path(
-            database=m.database, schema=m.schema, identifier=m.identifier
-        )
+    if destinations.is_destination_routing_enabled():
+        catalog = destinations.get_destination_catalog()
+        for model, entry in idx.replication_entries.items():
+            if entry.enabled:
+                model_relation_map[model], _ = starrocks_replication_source(catalog, model)
+    else:
+        for m in iter_models(load_manifest()):
+            model_relation_map[m.name] = relation_asset_key_path(
+                database=m.database, schema=m.schema, identifier=m.identifier
+            )
 
     specs: list[dict] = []
     for model_name, entry in sorted(idx.replication_entries.items()):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ...dbt import destinations
 from ...dbt.manifest import iter_models, load_manifest
 from ...orchestration_config import (
     default_orchestration_path,
@@ -24,8 +25,10 @@ def _optional_int(value) -> int | None:
 
 
 def build_auto_dbt_schedule_specs() -> list[dict]:
-    manifest = load_manifest()
-    models = {m.name for m in iter_models(manifest)}
+    if destinations.is_destination_routing_enabled():
+        models = destinations.get_destination_catalog().model_names
+    else:
+        models = {m.name for m in iter_models(load_manifest())}
     dbt_project_dir = get_dbt_project_dir()
     cfg_path = resolve_orchestration_path(
         dbt_project_dir=dbt_project_dir,

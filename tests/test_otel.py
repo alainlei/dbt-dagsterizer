@@ -88,6 +88,17 @@ class _CtxWithExplodingPartitionKey(_Ctx):
         raise RuntimeError("Cannot access partition_key for non-partitioned run")
 
 
+def test_dagster_transaction_uses_run_without_accessing_deprecated_run_id(monkeypatch):
+    ctx = _Ctx(run_id="r1", tags={}, job_name="my_job")
+
+    def deprecated_run_id(_context):
+        raise AssertionError("Deprecated context.run_id must not be accessed")
+
+    monkeypatch.setattr(_Ctx, "run_id", property(deprecated_run_id), raising=False)
+    _, _, attrs = otel_dagster_transaction_info(ctx)
+    assert attrs["dagster.run_id"] == "r1"
+
+
 def test_dagster_transaction_schedule():
     ctx = _Ctx(
         run_id="r1",

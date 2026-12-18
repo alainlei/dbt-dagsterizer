@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ....dbt import destinations
 from ....resources.dbt import get_dbt_project_dir
 
 
@@ -21,6 +22,11 @@ def _manifest_path() -> Path:
 
 
 def load_manifest() -> dict[str, Any]:
+    if destinations.is_destination_routing_enabled():
+        binding = destinations.get_destination_catalog().bindings.get("starrocks")
+        if binding is None:
+            raise ValueError("Partition-change SQL polling requires a StarRocks destination")
+        return binding.manifest
     path = _manifest_path()
     with path.open("r", encoding="utf-8") as f:
         return json.load(f)

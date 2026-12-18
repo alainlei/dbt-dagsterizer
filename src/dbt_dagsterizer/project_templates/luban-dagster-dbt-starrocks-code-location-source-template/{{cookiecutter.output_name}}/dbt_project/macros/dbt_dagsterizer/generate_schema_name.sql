@@ -11,12 +11,17 @@
   names such as:
     test_app_dws_dev_test_app_ods_dev
 
-  This override makes dbt use the configured schema/database verbatim.
+  For StarRocks only, use the configured schema/database verbatim. Other adapters
+  retain dbt's default schema generation, including custom-schema concatenation.
 #}
 {% macro generate_schema_name(custom_schema_name, node) -%}
-  {%- if custom_schema_name is not none -%}
-    {{ custom_schema_name | trim }}
+  {%- if target.type == 'starrocks' -%}
+    {%- if custom_schema_name is not none -%}
+      {{ custom_schema_name | trim }}
+    {%- else -%}
+      {{ starrocks_layer_schema(node) }}
+    {%- endif -%}
   {%- else -%}
-    {{ starrocks_layer_schema(node) }}
+    {{ dbt.default__generate_schema_name(custom_schema_name, node) }}
   {%- endif -%}
 {%- endmacro %}

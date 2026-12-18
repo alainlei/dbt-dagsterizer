@@ -27,7 +27,7 @@ def _sanitize_relation_part(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", value)
 
 
-def relation_asset_key_path(*, database: str, schema: str, identifier: str) -> list[str]:
+def relation_asset_key_path(*, database: str, schema: str, identifier: str, destination: str = "starrocks") -> list[str]:
     """Return the AssetKey path components for a dbt relation.
 
     Useful for constructing specs that must match the translator's
@@ -41,7 +41,7 @@ def relation_asset_key_path(*, database: str, schema: str, identifier: str) -> l
         database, schema = schema, ""
 
     parts = [p for p in [database, schema, identifier] if p]
-    return ["dbt", *parts]
+    return ["dbt_mssql" if destination == "mssql" else "dbt", *parts]
 
 
 class LubanDagsterDbtTranslator(DagsterDbtTranslator):
@@ -53,8 +53,10 @@ class LubanDagsterDbtTranslator(DagsterDbtTranslator):
         hourly_partitions_def: Optional[dg.PartitionsDefinition] = None,
         monthly_partitions_def: Optional[dg.PartitionsDefinition] = None,
         unobserved_source_keys: list[dg.AssetKey] | None = None,
+        destination: str = "starrocks",
     ):
         super().__init__()
+        self.destination = destination
         self.daily_partitions_def = daily_partitions_def
         self.hourly_partitions_def = hourly_partitions_def
         self.monthly_partitions_def = monthly_partitions_def
@@ -126,7 +128,11 @@ class LubanDagsterDbtTranslator(DagsterDbtTranslator):
         return self.propagator_mode == "eager"
 
     def get_asset_key(self, dbt_resource_props: Mapping[str, Any]) -> dg.AssetKey:
-        return _relation_asset_key(dbt_resource_props)
+        if self.destination == "starrocks":
+            return _relation_asset_key(dbt_resource_props)
+        from ...dbt.destinations import destination_asset_key
+
+        return dg.AssetKey(destination_asset_key(dbt_resource_props, self.destination))
 
     def get_group_name(self, dbt_resource_props: Mapping[str, Any]) -> Optional[str]:
         resource_type = dbt_resource_props.get("resource_type")

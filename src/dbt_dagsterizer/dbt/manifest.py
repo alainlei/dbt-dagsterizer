@@ -26,12 +26,17 @@ def _manifest_path() -> Path:
 
 
 def load_manifest() -> dict[str, Any]:
+    from .destinations import get_destination_catalog, is_destination_routing_enabled
+
+    if is_destination_routing_enabled():
+        return get_destination_catalog().validation_manifest
     target = os.getenv("DBT_TARGET") or os.getenv("LUBAN_DEFAULT_DBT_TARGET") or "development"
-    ensure_manifest(
-        dbt_project_dir=get_dbt_project_dir(),
-        dbt_profiles_dir=get_dbt_profiles_dir(),
-        dbt_target=target,
-    )
+    if os.getenv("LUBAN_DBT_PREPARE_ON_LOAD", "1").strip().lower() in {"1", "true", "yes"}:
+        ensure_manifest(
+            dbt_project_dir=get_dbt_project_dir(),
+            dbt_profiles_dir=get_dbt_profiles_dir(),
+            dbt_target=target,
+        )
     path = _manifest_path()
     with path.open("r", encoding="utf-8") as f:
         return json.load(f)

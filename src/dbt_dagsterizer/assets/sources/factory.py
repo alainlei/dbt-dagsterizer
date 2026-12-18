@@ -39,32 +39,24 @@ def build_observable_source_assets(
     source_db_env_var_map = source_db_env_var_map or {"ods": "STARROCKS_ODS_DB"}
     source_db_default_map = source_db_default_map or {}
 
-    # Handle multiple dbt assets (from partition-type separation)
-    # We need to merge them for source asset resolution
+    # Legacy partition-separated dbt assets share source-key maps; routed
+    # destination-separated assets do not need to share them.
     dbt_assets_list = dbt_assets if isinstance(dbt_assets, list) else [dbt_assets]
-    
-    # Handle empty list case
-    if not dbt_assets_list:
-        raise ValueError("dbt_assets cannot be empty")
-    
-    # The observable source asset key map depends purely on the translator's
-    # relation-based key builder (physical DB/schema/identifier).  Partition
-    # definitions and per-decorator instance state do not participate in key
-    # generation, so every @dbt_assets in a multi-element list is expected to
-    # yield identical source keys for the same source/table.  Assert the
-    # invariant defensively so a future refactor can never silently pick an
-    # incomplete map.
-    if len(dbt_assets_list) == 1:
+
+    # Routed specs carry the binding's physical key. Only legacy specs need
+    # dagster_dbt's output-name lookup and the identical-key-map invariant.
+    legacy_specs = [spec for spec in source_specs if spec.get("key_path") is None]
+    keys_by_source_table = {}
+    if legacy_specs:
+        if not dbt_assets_list:
+            raise ValueError("dbt_assets cannot be empty")
         dbt_assets_for_sources = dbt_assets_list[0]
-    else:
-        dbt_assets_for_sources = dbt_assets_list[0]
-        sample_keys_by_source_table: dict[str, dict[str, dg.AssetKey]] = {}
-        for source in {spec["source"] for spec in source_specs}:
-            sample_keys_by_source_table[source] = get_asset_keys_by_output_name_for_source(
+        for source in {spec["source"] for spec in legacy_specs}:
+            keys_by_source_table[source] = get_asset_keys_by_output_name_for_source(
                 [dbt_assets_for_sources], source
             )
         for alt in dbt_assets_list[1:]:
-            for source, expected in sample_keys_by_source_table.items():
+            for source, expected in keys_by_source_table.items():
                 actual = get_asset_keys_by_output_name_for_source([alt], source)
                 if expected != actual:
                     mismatches = sorted(
@@ -76,13 +68,6 @@ def build_observable_source_assets(
                         f"{mismatches}.  All @dbt_assets decorators must share the same translator "
                         "relation-key configuration."
                     )
-
-    source_names = {spec["source"] for spec in source_specs}
-    keys_by_source_table = {}
-    for source in source_names:
-        # Pass as a list with single element to satisfy the "exactly one" invariant
-        keys_by_table = get_asset_keys_by_output_name_for_source([dbt_assets_for_sources], source)
-        keys_by_source_table[source] = keys_by_table
 
     def resolve_source_asset_key(source_name: str, table_name: str) -> dg.AssetKey:
         keys_by_table = keys_by_source_table[source_name]
@@ -125,19 +110,31 @@ def build_observable_source_assets(
             else:
                 db_default = source_name
 
+        key_path = spec.get("key_path")
+        physical_namespace = [
+            str(spec[field]) for field in ("database", "schema") if spec.get(field)
+        ]
+
         @dg.observable_source_asset(
-            key=resolve_source_asset_key(source_name, dbt_name),
+            key=(
+                dg.AssetKey(key_path)
+                if key_path is not None
+                else resolve_source_asset_key(source_name, dbt_name)
+            ),
             group_name=_resolve_source_group_name(spec),
             required_resource_keys={"starrocks"},
         )
         def _observable(context) -> dg.DataVersion:
             db_name = os.getenv(db_env_var, db_default)
+            relation = ".".join(
+                _quoted_identifier(part) for part in [*(physical_namespace or [db_name]), table_name]
+            )
             value = context.resources.starrocks.query_scalar(
                 str(watermark_sql)
                 if watermark_sql
                 else (
                     f"select max({_quoted_identifier(str(watermark_column))}) "
-                    f"from {_quoted_identifier(db_name)}.{_quoted_identifier(table_name)}"
+                    f"from {relation}"
                 )
             )
             return dg.DataVersion(str(value) if value is not None else "")
@@ -162,8 +159,13 @@ def build_unobserved_source_assets(*, specs: list[dict]) -> list[dg.AssetsDefini
             key=dg.AssetKey(spec["key_path"]),
             group_name=spec.get("group") or DEFAULT_SOURCE_GROUP_NAME,
             description=(
-                f"dbt source {spec.get('source')}.{spec.get('name')} — declared without "
-                "meta.luban.observe.* metadata; lineage only, never materialized by Dagster."
+                f"dbt source {spec.get('source')}.{spec.get('name')} — MSSQL source; "
+                "lineage only, never observed or materialized by Dagster."
+                if spec.get("destination") == "mssql"
+                else (
+                    f"dbt source {spec.get('source')}.{spec.get('name')} — declared without "
+                    "meta.luban.observe.* metadata; lineage only, never materialized by Dagster."
+                )
             ),
         )
         for spec in specs

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -8,7 +7,7 @@ from typing import Any
 import click
 
 from ..cron import cron_expression_warnings, validate_cron_expression
-from ..dbt.manifest_prepare import load_manifest, manifest_path
+from ..dbt.manifest_prepare import manifest_path
 from ..orchestration_config import (
     PYTHON_JOB_DEFAULT_GROUP,
     normalize_timezone,
@@ -19,7 +18,11 @@ from ..orchestration_config import (
 from ..orchestration_config import index as index_orch
 from ..orchestration_config import save as save_orch
 from ..resources import RESOURCE_KEYS
-from .common import existing_model_names
+from .common import (
+    destination_routing_configured,
+    existing_model_names,
+    load_orchestration_manifest,
+)
 
 
 @dataclass(frozen=True)
@@ -259,7 +262,14 @@ def validate_orchestration(
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
     existing_models = existing_model_names(manifest)
-    idx = index_orch(orchestration)
+    try:
+        idx = index_orch(orchestration)
+    except ValueError as exc:
+        return [ValidationIssue("error", str(exc))]
+
+    for model in sorted(idx.model_destinations):
+        if model not in existing_models:
+            issues.append(ValidationIssue("error", f"model_destinations references missing model '{model}'"))
 
     for model in sorted(idx.asset_job_models):
         if model not in existing_models:
@@ -935,15 +945,22 @@ def save_orchestration_with_validation(
 ) -> None:
     issues = validate_orchestration_structure(orchestration=data)
 
-    mp = manifest_path(dbt_project_dir)
-    if prepare or mp.exists():
-        dbt_target = os.getenv("DBT_TARGET") or os.getenv("LUBAN_DEFAULT_DBT_TARGET") or "development"
-        manifest = load_manifest(
-            dbt_project_dir=dbt_project_dir,
-            dbt_profiles_dir=dbt_project_dir,
-            dbt_target=dbt_target,
-            prepare=prepare,
-        )
+    manifest = None
+    if not any(issue.level == "error" for issue in issues) and (
+        prepare or destination_routing_configured(data) or manifest_path(dbt_project_dir).exists()
+    ):
+        try:
+            manifest = load_orchestration_manifest(
+                dbt_project_dir=dbt_project_dir, orchestration=data, prepare=prepare
+            )
+        except FileNotFoundError as exc:
+            if prepare:
+                raise click.ClickException(str(exc)) from exc
+            # As with legacy projects without a manifest, allow structure-only
+            # mutations. Explicit `meta validate` never takes this fallback.
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    if manifest is not None:
         issues.extend(
             validate_orchestration(
                 manifest=manifest,

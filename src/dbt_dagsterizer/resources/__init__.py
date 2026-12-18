@@ -9,9 +9,14 @@ RESOURCE_KEYS: tuple[str, ...] = ("dbt", "starrocks", "mssql", "ssrs_agent")
 
 
 def get_resources():
-    return {
+    from ..dbt.destinations import get_destination_catalog, is_destination_routing_enabled
+
+    resources = {
         "dbt": make_dbt_resource(),
         "starrocks": make_starrocks_resource(),
         "mssql": make_mssql_resource(),
         "ssrs_agent": make_ssrs_agent_resource(),
     }
+    if is_destination_routing_enabled() and "mssql" in get_destination_catalog().bindings:
+        resources["dbt_mssql"] = make_dbt_resource(destination="mssql")
+    return resources

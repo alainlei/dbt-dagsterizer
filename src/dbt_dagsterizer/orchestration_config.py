@@ -157,6 +157,53 @@ def _ensure_list(parent: MutableMapping[str, Any], key: str) -> list[Any]:
     return value
 
 
+def parse_destination_config(data: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    if "dbt_targets" in data:
+        raise ValueError(
+            "dbt_targets is no longer supported in orchestration configuration; "
+            "move target names to DBT_TARGET (StarRocks) and DBT_MSSQL_TARGET (SQL Server) in .env."
+        )
+    destinations = {"starrocks", "mssql"}
+    raw_models = data.get("model_destinations", {})
+    if not isinstance(raw_models, Mapping):
+        raise ValueError("model_destinations must be a mapping")
+    models: dict[str, tuple[str, ...]] = {}
+    for model, selected in raw_models.items():
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model_destinations keys must be non-empty model names")
+        name = model.strip()
+        if name in models:
+            raise ValueError(f"model_destinations contains duplicate model '{name}'")
+        if not isinstance(selected, list) or not selected:
+            raise ValueError(f"model_destinations.{name} must be a non-empty list of destinations")
+        seen: set[str] = set()
+        for destination in selected:
+            if not isinstance(destination, str) or destination not in destinations:
+                raise ValueError(
+                    f"model_destinations.{name} contains unknown destination {destination!r}; expected starrocks|mssql"
+                )
+            if destination in seen:
+                raise ValueError(f"model_destinations.{name} contains duplicate destination '{destination}'")
+            seen.add(destination)
+        models[name] = tuple(selected)
+    return models
+
+
+def set_model_destinations(
+    *, data: MutableMapping[str, Any], model: str, destinations: list[str]
+) -> None:
+    """Replace one model's destinations; never silently deduplicate selections."""
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty model name")
+    model = model.strip()
+    existing = data.get("model_destinations", {})
+    if not isinstance(existing, Mapping):
+        raise ValueError("model_destinations must be a mapping")
+    candidate = {**data, "model_destinations": {**existing, model: destinations}}
+    models = parse_destination_config(candidate)
+    _ensure_mapping(data, "model_destinations")[model] = list(models[model])
+
+
 @dataclass(frozen=True)
 class OrchestrationIndex:
     partitions_by_model: dict[str, str]  # model -> "daily"|"hourly"|"monthly"|"unpartitioned"
@@ -168,9 +215,11 @@ class OrchestrationIndex:
     timezone: str = "UTC"  # Global schedule execution timezone
     replication_enabled: bool = False
     replication_entries: dict[str, ReplicationEntry] = field(default_factory=dict)  # model_name -> config
+    model_destinations: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def index(data: Mapping[str, Any]) -> OrchestrationIndex:
+    model_destinations = parse_destination_config(data)
     partitions_by_model: dict[str, str] = {}
 
     partitions = data.get("partitions")
@@ -292,6 +341,7 @@ def index(data: Mapping[str, Any]) -> OrchestrationIndex:
         timezone=timezone,
         replication_enabled=replication_enabled,
         replication_entries=replication_entries,
+        model_destinations=model_destinations,
     )
 
 

@@ -6,6 +6,8 @@ from datetime import date, datetime, timedelta, timezone
 import dagster as dg
 
 from ....assets.dbt.prepare import prepare_manifest_if_missing
+from ....dbt import destinations
+from ....jobs.dbt.factory import destination_job_selection, resolve_sensor_asset_selection
 from ....jobs.dbt.jobs import get_dbt_jobs_by_name
 from ....partitions import add_months, month_floor
 from .dbt_manifest import load_manifest
@@ -50,6 +52,21 @@ def _parse_watermark_cursor(cursor: str | None) -> dict[str, str] | None:
 
 
 def build_dbt_partition_change_sensors(*, specs: list[dict]) -> list[dg.SensorDefinition]:
+    catalog = destinations.get_destination_catalog() if destinations.is_destination_routing_enabled() else None
+    if catalog is not None:
+        supported_specs = []
+        for spec in specs:
+            model = spec["detector_model"]
+            supported = model in catalog.model_names and "starrocks" in catalog.model_destinations(model)
+            if not supported:
+                if not spec.get("enabled", True):
+                    continue
+                raise ValueError(
+                    f"Partition-change detector model '{model}' requires a StarRocks destination; "
+                    "SQL polling does not support MSSQL-only models"
+                )
+            supported_specs.append(spec)
+        specs = supported_specs
     duplicated = set()
     seen = set()
     for spec in specs:
@@ -78,6 +95,8 @@ def build_dbt_partition_change_sensors(*, specs: list[dict]) -> list[dg.SensorDe
         job_name = spec["job_name"]
         detector_model = spec["detector_model"]
         job = get_dbt_jobs_by_name()[job_name]
+        target_selection = destination_job_selection(job, "starrocks") if catalog is not None else None
+        detector_manifest = catalog.bindings["starrocks"].manifest if catalog is not None else None
 
         lookback_days = int(spec.get("lookback_days", 0))
         offset_days = int(spec.get("offset_days", 0))
@@ -93,8 +112,17 @@ def build_dbt_partition_change_sensors(*, specs: list[dict]) -> list[dg.SensorDe
             required_resource_keys={"starrocks"},
         )
         def _sensor(context: dg.SensorEvaluationContext):
-            prepare_manifest_if_missing()
-            manifest = load_manifest()
+            asset_selection = resolve_sensor_asset_selection(target_selection, context)
+            if asset_selection == []:
+                yield dg.SkipReason(f"Job '{job_name}' has no StarRocks assets selected")
+                return
+            if detector_manifest is None:
+                prepare_manifest_if_missing()
+                manifest = load_manifest()
+            else:
+                # Capture the matching StarRocks manifest at definition load; never consult
+                # the default target or a different project's runtime catalogue here.
+                manifest = detector_manifest
             detector_meta = spec.get("meta")
             if not isinstance(detector_meta, dict) or not detector_meta:
                 raise ValueError(f"Partition-change detector spec '{sensor_name}' is missing meta")
@@ -205,6 +233,7 @@ def build_dbt_partition_change_sensors(*, specs: list[dict]) -> list[dg.SensorDe
                 yield dg.RunRequest(
                     partition_key=partition_key,
                     run_key=run_key,
+                    asset_selection=asset_selection,
                     tags={
                         "luban/detector_model": detector_model,
                         "luban/detect_relation": sparse_meta.detect_relation,

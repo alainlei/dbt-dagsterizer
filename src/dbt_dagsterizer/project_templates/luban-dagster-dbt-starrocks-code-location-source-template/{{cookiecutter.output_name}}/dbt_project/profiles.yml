@@ -16,6 +16,19 @@
         - "SET new_planner_optimize_timeout = {% raw %}{{ env_var('STARROCKS_PLANNER_OPTIMIZE_TIMEOUT_MS', '300000') }}{% endraw %}"
         - "SET query_timeout = {% raw %}{{ env_var('STARROCKS_QUERY_TIMEOUT_SECONDS', '3600') }}{% endraw %}"
 
+    sqlserver_development:
+      type: sqlserver
+      driver: "ODBC Driver 18 for SQL Server"
+      server: "{% raw %}{{ env_var('DBT_MSSQL_HOST') }}{% endraw %}"
+      port: "{% raw %}{{ env_var('DBT_MSSQL_PORT', '1433') | as_number }}{% endraw %}"
+      database: "{% raw %}{{ env_var('DBT_MSSQL_DATABASE') }}{% endraw %}"
+      schema: "{% raw %}{{ env_var('DBT_MSSQL_SCHEMA', 'dbo') }}{% endraw %}"
+      user: "{% raw %}{{ env_var('DBT_MSSQL_USER') }}{% endraw %}"
+      password: "{% raw %}{{ env_var('DBT_ENV_SECRET_MSSQL_PASSWORD') }}{% endraw %}"
+      encrypt: true
+      trust_cert: false
+      threads: "{% raw %}{{ env_var('DBT_THREADS', '4') | as_number }}{% endraw %}"
+
     sandbox:
       type: starrocks
       host: "{% raw %}{{ env_var('STARROCKS_HOST', 'localhost') }}{% endraw %}"

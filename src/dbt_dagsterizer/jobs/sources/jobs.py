@@ -37,10 +37,17 @@ def get_observe_sources_jobs():
     from ...assets.sources.factory import build_observable_source_assets
 
     batch_size = resolve_observe_batch_size()
+    source_specs = load_filtered_observable_sources()
+    if not source_specs:
+        return []
 
     observable_source_assets = build_observable_source_assets(
-        dbt_assets=get_dbt_assets(),
-        source_specs=load_filtered_observable_sources(),
+        dbt_assets=(
+            get_dbt_assets()
+            if any(spec.get("key_path") is None for spec in source_specs)
+            else []
+        ),
+        source_specs=source_specs,
     )
 
     names = observe_job_names(

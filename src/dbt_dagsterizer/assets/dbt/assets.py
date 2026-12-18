@@ -6,6 +6,11 @@ import dagster as dg
 from dagster_dbt import DbtCliResource, DbtProject, dbt_assets
 from dagster_dbt.errors import DagsterDbtCliRuntimeError
 
+from ...dbt.destinations import (
+    get_definition_cache,
+    get_destination_catalog,
+    is_destination_routing_enabled,
+)
 from ...dbt.row_counts import get_row_counts_from_starrocks
 from ...dbt.run_results import (
     add_run_results_telemetry,
@@ -51,7 +56,9 @@ def _emit_partition_row_counts(
     context,
     dbt_project_dir: Path,
     translator,
-    run_results_json
+    run_results_json,
+    manifest: dict | None = None,
+    destination: str = "starrocks",
 ):
     """Emit AssetObservation events with row count metadata for partitioned assets.
     
@@ -85,22 +92,23 @@ def _emit_partition_row_counts(
         context.log.info("Row counts: No partition_key (non-partitioned run)")
         pass
     
-    # Load manifest to get resource props for each node (if not already loaded)
-    if not manifest_path.exists():
-        context.log.warning(f"Row counts: manifest.json not found at {manifest_path}")
-        return
-    
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
-    except Exception as e:
-        context.log.warning(f"Row counts: Failed to load manifest.json: {e}")
-        return
+    if manifest is None:
+        if not manifest_path.exists():
+            context.log.warning(f"Row counts: manifest.json not found at {manifest_path}")
+            return
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as e:
+            context.log.warning(f"Row counts: Failed to load manifest.json: {e}")
+            return
     
     nodes = manifest.get("nodes", {})
     
     # Emit observations for each asset with row count
     for unique_id, affected_row_count in affected_row_counts.items():
+        if destination == "mssql" and affected_row_count < 0:
+            continue
         node = nodes.get(unique_id)
         total_row_count = -1
 
@@ -120,16 +128,12 @@ def _emit_partition_row_counts(
             "last_run_affected_row_count": dg.MetadataValue.int(affected_row_count),
         }
 
-        # Query StarRocks for the total table row count
-        try:
-            context.log.info("Row counts: Attempting to query StarRocks for row counts...")
-            starrocks_client = make_starrocks_resource()
-            total_row_count = get_row_counts_from_starrocks(
-                client=starrocks_client,
-                node=node
-            )
-        except Exception as e:
-            context.log.warning(f"Row counts: Failed to query StarRocks: {e}")
+        if destination == "starrocks":
+            try:
+                starrocks_client = make_starrocks_resource()
+                total_row_count = get_row_counts_from_starrocks(client=starrocks_client, node=node)
+            except Exception as e:
+                context.log.warning(f"Row counts: Failed to query StarRocks: {e}")
             
         # Emit AssetObservation event with metadata
         yield dg.AssetObservation(
@@ -157,9 +161,21 @@ def _should_retry_dbt_cli_error(*, message: str, retry_number: int) -> bool:
 
 def get_dbt_assets():
     global _dbt_assets_def
-    if _dbt_assets_def is not None:
+    cache = get_definition_cache()
+    if cache is not None and "dbt_assets" in cache:
+        return cache["dbt_assets"]
+    routing = is_destination_routing_enabled()
+    if cache is None and not routing and _dbt_assets_def is not None:
         return _dbt_assets_def
+    result = _build_destination_assets() if routing else _build_legacy_assets()
+    if cache is not None:
+        cache["dbt_assets"] = result
+    elif not routing:
+        _dbt_assets_def = result
+    return result
 
+
+def _build_legacy_assets():
     dbt_project_dir = get_dbt_project_dir()
     dbt_target = os.getenv("DBT_TARGET") or os.getenv("LUBAN_DEFAULT_DBT_TARGET") or "development"
     dbt_project = DbtProject(
@@ -277,8 +293,8 @@ def get_dbt_assets():
                 # After dbt stream completes, emit row count metadata
                 # Add run results telemetry
                 add_run_results_telemetry(
-                    run_results_path=dbt_project_dir / "target" / "run_results.json",
-                    manifest_path=dbt_project_dir / "target" / "manifest.json",
+                    run_results_path=dbt_invocation.target_path / "run_results.json",
+                    manifest_path=dbt_invocation.target_path / "manifest.json",
                     parent_span_attributes={
                         "dbt.target": dbt_target,
                     },
@@ -289,8 +305,93 @@ def get_dbt_assets():
                     context=context,
                     dbt_project_dir=dbt_project_dir,
                     translator=translator,
-                    run_results_json=dbt_invocation.get_artifact('run_results.json')
+                    run_results_json=dbt_invocation.get_artifact('run_results.json'),
+                    manifest=dbt_invocation.get_artifact('manifest.json'),
                 )
 
-    _dbt_assets_def = _dbt_assets
-    return _dbt_assets_def
+    return _dbt_assets
+
+
+def _build_destination_assets():
+    catalog = get_destination_catalog()
+    project_dir = get_dbt_project_dir()
+    config = index_orch(load_orch(default_orchestration_path(dbt_project_dir=project_dir)))
+    from ...partitions import get_partitions_def
+
+    definitions = []
+    for destination, binding in catalog.bindings.items():
+        partitions = {
+            kind: get_partitions_def(
+                kind,
+                include_current_day_partition=config.daily_include_current_day_partition,
+                include_current_hour_partition=config.hourly_include_current_hour_partition,
+                include_current_month_partition=config.monthly_include_current_month_partition,
+                timezone=config.timezone,
+            )
+            for kind in set(config.partitions_by_model.values())
+        }
+        translator = LubanDagsterDbtTranslator(
+            daily_partitions_def=partitions.get("daily"),
+            hourly_partitions_def=partitions.get("hourly"),
+            monthly_partitions_def=partitions.get("monthly"),
+            partitions_by_model=config.partitions_by_model,
+            automation_observable_tables={s["table"] for s in load_filtered_observable_sources()} if destination == "starrocks" else set(),
+            unobserved_source_keys=[dg.AssetKey(k) for k in load_unobserved_source_key_paths(destination=destination)],
+            destination=destination,
+        )
+        grouped = {}
+        for uid in sorted(binding.selected_unique_ids):
+            props = binding.manifest["nodes"][uid]
+            kind = config.partitions_by_model.get(props.get("name"))
+            kind = kind if kind in {"daily", "hourly", "monthly"} else "unpartitioned"
+            grouped.setdefault(kind, []).append(uid)
+        for kind, selected in grouped.items():
+            definitions.append(_destination_assets_definition(binding, translator, kind, selected))
+    return definitions
+
+
+def _destination_assets_definition(binding, translator, partition_type, selected):
+    select = " ".join("fqn:" + ".".join(binding.manifest["nodes"][uid]["fqn"]) for uid in selected)
+
+    @dbt_assets(
+        manifest=binding.manifest,
+        select=select,
+        name=f"dbt_{binding.destination}_{partition_type}",
+        dagster_dbt_translator=translator,
+        required_resource_keys={binding.resource_key},
+    )
+    def destination_assets(context):
+        resource = getattr(context.resources, binding.resource_key)
+        yield from _execute_destination_assets(context, resource, binding, translator)
+
+    return destination_assets
+
+
+def _execute_destination_assets(context, resource, binding, translator):
+    retry_number = int(getattr(context, "retry_number", 0) or 0)
+    name, _, attrs = otel_dagster_transaction_info(context)
+    attrs.update({"dagster.retry_number": retry_number, "dbt.target": binding.target})
+    with otel_transaction_span(name, attributes=attrs):
+        variables = _get_dbt_vars_for_context(context)
+        args = ["build"]
+        if variables:
+            args += ["--vars", json.dumps(variables)]
+        with otel_span("dbt.cli", attributes={"dbt.target": binding.target}) as span:
+            try:
+                invocation = resource.cli(args, context=context)
+                yield from invocation.stream()
+            except DagsterDbtCliRuntimeError as exc:
+                otel_record_exception(span, exc)
+                if _should_retry_dbt_cli_error(message=str(exc), retry_number=retry_number):
+                    raise dg.RetryRequested(seconds_to_wait=2) from exc
+                raise
+            add_run_results_telemetry(
+                run_results_path=invocation.target_path / "run_results.json",
+                manifest_path=invocation.target_path / "manifest.json",
+                parent_span_attributes={"dbt.target": binding.target},
+            )
+            yield from _emit_partition_row_counts(
+                context=context, dbt_project_dir=Path(resource.project_dir), translator=translator,
+                run_results_json=invocation.get_artifact("run_results.json"),
+                manifest=invocation.get_artifact("manifest.json"), destination=binding.destination,
+            )

@@ -4,6 +4,12 @@ from pathlib import Path
 
 from dagster import Definitions, asset
 
+from .dbt.destinations import (
+    definition_scope,
+    get_destination_catalog,
+    is_destination_routing_enabled,
+)
+from .dbt.manifest_prepare import _PREPARATION_LOCK
 from .env_utils import temporary_env
 
 
@@ -44,7 +50,7 @@ def build_definitions(
     if default_dbt_target is not None:
         env["LUBAN_DEFAULT_DBT_TARGET"] = default_dbt_target
 
-    with temporary_env(env):
+    with _PREPARATION_LOCK, temporary_env(env), definition_scope():
         if not _has_any_dbt_models(resolved_dbt_project_dir):
             @asset(name="project_ready")
             def project_ready(_context) -> None:
@@ -67,7 +73,8 @@ def build_definitions(
         from .schedules import get_schedules
         from .sensors import get_sensors
 
-        # Build jobs first to ensure they're cached before schedules reference them
+        if is_destination_routing_enabled():
+            get_destination_catalog()
         jobs = get_jobs()
 
         return Definitions(

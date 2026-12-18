@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ...assets.dbt.translator import relation_asset_key_path
+from ...dbt import destinations
 from ...dbt.manifest import iter_models, load_manifest
 from ...orchestration_config import (
     default_orchestration_path,
@@ -20,10 +21,19 @@ from .presets import models_job
 
 
 def build_auto_dbt_job_specs() -> list[dict]:
-    manifest = load_manifest()
-    models = iter_models(manifest)
-    existing_models = {m.name for m in models}
-    model_relations = {m.name: relation_asset_key_path(database=m.database, schema=m.schema, identifier=m.identifier) for m in models}
+    model_variants = None
+    model_relations = None
+    if destinations.is_destination_routing_enabled():
+        catalog = destinations.get_destination_catalog()
+        existing_models = catalog.model_names
+        model_variants = {model: catalog.model_keys(model) for model in existing_models}
+    else:
+        models = iter_models(load_manifest())
+        existing_models = {m.name for m in models}
+        model_relations = {
+            m.name: relation_asset_key_path(database=m.database, schema=m.schema, identifier=m.identifier)
+            for m in models
+        }
 
     dbt_project_dir = get_dbt_project_dir()
     cfg_path = resolve_orchestration_path(
@@ -75,6 +85,7 @@ def build_auto_dbt_job_specs() -> list[dict]:
                     name=str(job_name),
                     models=models_list,
                     model_relations=model_relations,
+                    model_variants=model_variants,
                     include_upstream=include_upstream,
                     partitions=partitions_value,
                 )
@@ -89,6 +100,7 @@ def build_auto_dbt_job_specs() -> list[dict]:
                 name=str(derive_job_name_for_model(idx, model=model)),
                 models=[model],
                 model_relations=model_relations,
+                model_variants=model_variants,
                 include_upstream=False,
                 partitions=partitions_value,
             )

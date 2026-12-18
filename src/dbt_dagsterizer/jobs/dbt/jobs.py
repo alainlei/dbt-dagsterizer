@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from ...assets.dbt.translator import relation_asset_key_path
+from ...dbt import destinations
 from ...dbt.manifest import iter_models, load_manifest
 from ...orchestration_config import (
     default_orchestration_path,
@@ -33,7 +34,11 @@ def _build_model_relation_index() -> dict[str, list[str]]:
 
 
 def _normalize_manual_job_specs(job_specs: list[dict]) -> list[dict]:
-    model_relations = _build_model_relation_index()
+    if destinations.is_destination_routing_enabled():
+        catalog = destinations.get_destination_catalog()
+        model_variants = {model: catalog.model_keys(model) for model in catalog.model_names}
+    else:
+        model_variants = {model: [key] for model, key in _build_model_relation_index().items()}
     normalized_specs: list[dict] = []
 
     for spec in job_specs:
@@ -56,9 +61,9 @@ def _normalize_manual_job_specs(job_specs: list[dict]) -> list[dict]:
                 and len(key) == 2
                 and key[0] == "dbt"
                 and isinstance(key[1], str)
-                and key[1] in model_relations
+                and key[1] in model_variants
             ):
-                normalized_keys.append(model_relations[key[1]])
+                normalized_keys.extend(model_variants[key[1]])
                 changed = True
             else:
                 normalized_keys.append(key)
@@ -78,7 +83,9 @@ def _normalize_manual_job_specs(job_specs: list[dict]) -> list[dict]:
 
 def get_dbt_jobs_by_name():
     global _dbt_jobs_by_name
-    if _dbt_jobs_by_name is None:
+    cache = destinations.get_definition_cache()
+    cached = cache.get("dbt_jobs_by_name") if cache is not None else _dbt_jobs_by_name
+    if cached is None:
         dbt_project_dir = get_dbt_project_dir()
 
         # Read include_current_day_partition from orchestration config
@@ -90,14 +97,18 @@ def get_dbt_jobs_by_name():
         orch_index = index_orch(orch_cfg)
 
         manual_specs = _normalize_manual_job_specs(DBT_JOB_SPECS)
-        _dbt_jobs_by_name = build_dbt_asset_jobs(
+        cached = build_dbt_asset_jobs(
             build_auto_dbt_job_specs() + manual_specs,
             include_current_day_partition=orch_index.daily_include_current_day_partition,
             include_current_hour_partition=orch_index.hourly_include_current_hour_partition,
             include_current_month_partition=orch_index.monthly_include_current_month_partition,
             timezone=orch_index.timezone,
         )
-    return _dbt_jobs_by_name
+        if cache is not None:
+            cache["dbt_jobs_by_name"] = cached
+        else:
+            _dbt_jobs_by_name = cached
+    return cached
 
 
 def get_dbt_jobs():

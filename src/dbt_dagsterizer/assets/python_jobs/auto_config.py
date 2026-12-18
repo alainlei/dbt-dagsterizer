@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ...dbt import destinations
 from ...dbt.manifest import iter_models, load_manifest
 from ...orchestration_config import (
     PYTHON_JOB_DEFAULT_GROUP,
@@ -101,13 +102,18 @@ def build_auto_python_job_specs() -> list[dict]:
 
     dbt_python_dir = register_dbt_python_path(dbt_project_dir=dbt_project_dir)
 
-    manifest = load_manifest()
-    models = list(iter_models(manifest))
-    existing_models = {m.name for m in models}
-    model_relations = {
-        m.name: relation_asset_key_path(database=m.database, schema=m.schema, identifier=m.identifier)
-        for m in models
-    }
+    if destinations.is_destination_routing_enabled():
+        catalog = destinations.get_destination_catalog()
+        existing_models = catalog.model_names
+        # A single-model consumer waits for StarRocks when available, not both outputs.
+        model_relations = {model: catalog.preferred_model_key(model) for model in existing_models}
+    else:
+        models = list(iter_models(load_manifest()))
+        existing_models = {m.name for m in models}
+        model_relations = {
+            m.name: relation_asset_key_path(database=m.database, schema=m.schema, identifier=m.identifier)
+            for m in models
+        }
 
     for entry in entries:
         if not isinstance(entry, Mapping):

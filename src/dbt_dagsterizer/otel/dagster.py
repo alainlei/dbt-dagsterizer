@@ -152,11 +152,7 @@ def otel_dagster_transaction_info(context: Any) -> tuple[str, str, dict[str, Any
         "dagster.code_location": code_location,
     }
 
-    run_id = (
-        getattr(context, "run_id", "")
-        or getattr(getattr(context, "run", None), "run_id", "")
-        or ""
-    )
+    run_id = getattr(getattr(context, "run", None), "run_id", "")
     if run_id:
         attrs["dagster.run_id"] = run_id
 

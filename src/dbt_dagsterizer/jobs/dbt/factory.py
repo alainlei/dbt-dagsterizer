@@ -1,12 +1,14 @@
 import json
+import re
 
 import dagster as dg
 from dagster import AssetKey, AssetSelection, define_asset_job
+from dagster._core.definitions.unresolved_asset_job_definition import UnresolvedAssetJobDefinition
 
 from ...assets.dbt.vars import _get_dbt_vars_for_context
+from ...dbt import destinations
 from ...k8s_tags import with_luban_run_k8s_config_tag
 from ...partitions import get_partitions_def
-from ...resources.dbt import get_dbt_project_dir
 
 
 def _get_partitions_def(
@@ -47,7 +49,16 @@ def _build_selection(selection_spec):
         keys = [AssetKey(path) for path in selection_spec["keys"]]
         selection = AssetSelection.assets(*keys)
         if selection_spec.get("upstream"):
-            selection = selection.upstream()
+            if destinations.is_destination_routing_enabled():
+                # Expand each variant independently; never cross destination boundaries.
+                selection = AssetSelection.assets()
+                for key in keys:
+                    upstream = AssetSelection.assets(key).upstream()
+                    if key.path[0] in {"dbt", "dbt_mssql"}:
+                        upstream &= AssetSelection.key_prefixes(key.path[0])
+                    selection |= upstream
+            else:
+                selection = selection.upstream()
         return selection
 
     raise ValueError(f"Unsupported selection type: {selection_type}")
@@ -55,6 +66,79 @@ def _build_selection(selection_spec):
 
 def _sanitized_name(name: str) -> str:
     return "".join([c if (c.isalnum() or c == "_") else "_" for c in name])
+
+
+def _resolve_destination_cli_selections(job_spec):
+    """Resolve dbt syntax on each target, then emit exact, permitted selectors."""
+    from dagster_dbt.utils import select_unique_ids
+
+    command = job_spec.get("command", "build")
+    if command not in {"build", "run", "test", "seed", "snapshot", "compile"}:
+        raise ValueError(f"Routed dbt CLI job '{job_spec['name']}' cannot safely run command '{command}'")
+    select = job_spec.get("select")
+    exclude = job_spec.get("exclude", "")
+    if not isinstance(select, str) or not select.strip() or not isinstance(exclude, str):
+        raise ValueError(f"Routed dbt CLI job '{job_spec['name']}' requires a non-empty select expression")
+
+    selections = []
+    for binding in destinations.get_destination_catalog().bindings.values():
+        try:
+            selected = select_unique_ids(
+                select=select, exclude=exclude, selector="", project=None, manifest_json=binding.manifest
+            ) & binding.selected_unique_ids
+            if not selected:
+                continue
+            selectors = []
+            for unique_id in sorted(selected):
+                node = binding.manifest["nodes"][unique_id]
+                fqn = ".".join(node.get("fqn") or [])
+                resource_type = node.get("resource_type")
+                if not fqn or not re.fullmatch(r"[A-Za-z0-9_.-]+", fqn) or resource_type not in {
+                    "model", "seed", "snapshot"
+                }:
+                    raise ValueError(f"Cannot safely select dbt node '{unique_id}' by FQN")
+                selectors.append(f"fqn:{fqn},resource_type:{resource_type}")
+            exact_select = " ".join(selectors)
+            resolved = select_unique_ids(
+                select=exact_select, exclude="", selector="", project=None, manifest_json=binding.manifest
+            )
+            executable_ids = {
+                uid for uid in resolved
+                if binding.manifest.get("nodes", {}).get(uid, {}).get("resource_type") in {"model", "seed", "snapshot"}
+            }
+            if executable_ids != set(selected):
+                raise ValueError("Exact selectors would select additional or missing dbt resources")
+        except Exception as exc:
+            raise ValueError(
+                f"Cannot safely resolve dbt CLI job '{job_spec['name']}' for {binding.destination}: {exc}"
+            ) from exc
+        selections.append((binding, exact_select))
+    if not selections:
+        raise ValueError(f"dbt CLI job '{job_spec['name']}' selects no permitted destination models")
+    return selections
+
+
+def destination_job_selection(job, destination: str) -> AssetSelection | None:
+    """Restrict asset sensor requests, or reject CLI jobs that cannot be subsetted."""
+    prefix = "dbt" if destination == "starrocks" else "dbt_mssql"
+    if isinstance(job, UnresolvedAssetJobDefinition):
+        return job.selection & AssetSelection.key_prefixes(prefix)
+    asset_keys = job.asset_layer.executable_asset_keys
+    if asset_keys:
+        return AssetSelection.assets(*[key for key in asset_keys if key.path[0] == prefix])
+    dbt_resources = job.required_resource_keys & {"dbt", "dbt_mssql"}
+    if dbt_resources != {prefix}:
+        raise ValueError(
+            f"Sensor for {destination} cannot safely target mixed or other-destination CLI job '{job.name}'; "
+            "use an asset job or a single-destination CLI job"
+        )
+    return None
+
+
+def resolve_sensor_asset_selection(selection, context):
+    if selection is None:
+        return None
+    return sorted(selection.resolve(context.repository_def.asset_graph), key=lambda key: key.path)
 
 
 def _build_dbt_cli_job(
@@ -76,20 +160,32 @@ def _build_dbt_cli_job(
         include_current_month_partition=include_current_month_partition,
         timezone=timezone,
     )
-    op_name = _sanitized_name(f"run_{job_name}")
+    routed = destinations.is_destination_routing_enabled()
+    selections = _resolve_destination_cli_selections(job_spec) if routed else [(None, select)]
 
-    @dg.op(name=op_name, required_resource_keys={"dbt"})
-    def _run(context):
-        partition_vars = _get_dbt_vars_for_context(context) or {}
-        combined_vars = {**partition_vars, **vars_dict}
-        args = [command, "--select", select]
-        if combined_vars:
-            args += ["--vars", json.dumps(combined_vars)]
-        target_path = get_dbt_project_dir() / "target"
-        invocation = context.resources.dbt.cli(args, context=context, target_path=target_path)
-        for event in invocation.stream_raw_events():
-            context.log.info(str(event))
-        invocation.wait()
+    def _make_op(binding, resolved_select):
+        suffix = f"_{binding.destination}" if binding is not None else ""
+        op_name = _sanitized_name(f"run_{job_name}{suffix}")
+        resource_key = binding.resource_key if binding is not None else "dbt"
+
+        @dg.op(name=op_name, required_resource_keys={resource_key})
+        def _run(context):
+            partition_vars = _get_dbt_vars_for_context(context) or {}
+            combined_vars = {**partition_vars, **vars_dict}
+            args = [command, "--select", resolved_select]
+            if binding is not None:
+                args += ["--target", binding.target, "--indirect-selection", "cautious"]
+            if combined_vars:
+                args += ["--vars", json.dumps(combined_vars)]
+            # DbtCliResource owns the invocation-isolated artifact directory.
+            invocation = getattr(context.resources, resource_key).cli(args, context=context)
+            for event in invocation.stream_raw_events():
+                context.log.info(str(event))
+            invocation.wait()
+
+        return _run
+
+    ops = [_make_op(binding, resolved_select) for binding, resolved_select in selections]
 
     @dg.job(
         name=job_name,
@@ -97,7 +193,8 @@ def _build_dbt_cli_job(
         tags=with_luban_run_k8s_config_tag(job_spec.get("tags")),
     )
     def _job():
-        _run()
+        for run_op in ops:
+            run_op()
 
     return _job
 

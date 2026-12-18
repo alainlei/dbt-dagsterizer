@@ -1458,3 +1458,69 @@ def test_add_months_always_returns_first_of_month():
 
     assert add_months(date(2026, 8, 31), 1) == date(2026, 9, 1)
     assert add_months(date(2026, 8, 15), 0) == date(2026, 8, 1)
+
+
+@pytest.mark.parametrize("partition_type,unit", [("daily", "day"), ("hourly", "hour"), ("monthly", "month")])
+def test_partition_cache_identity_includes_effective_end_offset(monkeypatch, partition_type, unit):
+    from dbt_dagsterizer import partitions
+
+    start = "2024-01-01-00:00" if partition_type == "hourly" else "2024-01-01"
+    monkeypatch.setenv(f"DAGSTER_{partition_type.upper()}_PARTITIONS_START_DATE", start)
+    reset = getattr(partitions, f"reset_{partition_type}_partitions_def")
+    reset()
+    flag = f"include_current_{unit}_partition"
+
+    current = partitions.get_partitions_def(partition_type, timezone="UTC")
+    assert partitions.get_partitions_def(partition_type, **{flag: True}) is current
+    completed = partitions.get_partitions_def(partition_type, timezone="UTC", **{flag: False})
+    assert completed is not current
+    assert completed.end_offset == 0
+    assert current.end_offset == 1
+    assert partitions.get_partitions_def(partition_type, **{flag: False}) is completed
+    changed_back = partitions.get_partitions_def(partition_type, **{flag: True})
+    assert changed_back.end_offset == 1
+    assert changed_back is not completed
+    reset()
+
+
+@pytest.mark.parametrize("partition_type", ["daily", "hourly", "monthly"])
+def test_partition_cache_identity_includes_start_date(monkeypatch, partition_type):
+    from dbt_dagsterizer import partitions
+
+    env_var = f"DAGSTER_{partition_type.upper()}_PARTITIONS_START_DATE"
+    suffix = "-00:00" if partition_type == "hourly" else ""
+    reset = getattr(partitions, f"reset_{partition_type}_partitions_def")
+    reset()
+    monkeypatch.setenv(env_var, f"2024-01-01{suffix}")
+    first = partitions.get_partitions_def(partition_type, timezone="Asia/Macau")
+    monkeypatch.setenv(env_var, f"2025-02-01{suffix}")
+    second = partitions.get_partitions_def(partition_type, timezone="Asia/Macau")
+
+    assert second is not first
+    assert first.start.strftime("%Y-%m-%d") == "2024-01-01"
+    assert second.start.strftime("%Y-%m-%d") == "2025-02-01"
+    assert partitions.get_partitions_def(partition_type, timezone="Asia/Macau") is second
+    monkeypatch.delenv(env_var)
+    with pytest.raises(ValueError, match=env_var):
+        partitions.get_partitions_def(partition_type, timezone="Asia/Macau")
+    reset()
+
+
+@pytest.mark.parametrize("partition_type", ["daily", "hourly", "monthly"])
+def test_partition_cache_reset_and_timezone_identity(monkeypatch, partition_type):
+    from dbt_dagsterizer import partitions
+
+    start = "2024-01-01-00:00" if partition_type == "hourly" else "2024-01-01"
+    monkeypatch.setenv(f"DAGSTER_{partition_type.upper()}_PARTITIONS_START_DATE", start)
+    reset = getattr(partitions, f"reset_{partition_type}_partitions_def")
+    reset()
+    utc = partitions.get_partitions_def(partition_type)
+    macau = partitions.get_partitions_def(partition_type, timezone="Asia/Macau")
+    assert utc is not macau
+    assert utc.timezone == "UTC"
+    assert macau.timezone == "Asia/Macau"
+    assert partitions.get_partitions_def(partition_type, timezone="Asia/Macau") is macau
+    reset()
+    assert getattr(partitions, f"_{partition_type}_partitions_cache_key") is None
+    assert partitions.get_partitions_def(partition_type, timezone="Asia/Macau") is not macau
+    reset()

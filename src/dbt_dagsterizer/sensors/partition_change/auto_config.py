@@ -4,6 +4,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from ...assets.dbt.translator import relation_asset_key_path
+from ...dbt import destinations
 from ...dbt.manifest import iter_models, load_manifest
 from ...orchestration_config import (
     default_orchestration_path,
@@ -28,8 +29,8 @@ def _build_model_relation_index(manifest: dict) -> dict[str, list[str]]:
 
 
 def build_auto_partition_change_detection_specs() -> list[dict]:
-    manifest = load_manifest()
-    existing_models = {m.name for m in iter_models(manifest)}
+    catalog = destinations.get_destination_catalog() if destinations.is_destination_routing_enabled() else None
+    existing_models = catalog.model_names if catalog is not None else {m.name for m in iter_models(load_manifest())}
     dbt_project_dir = get_dbt_project_dir()
     cfg_path = resolve_orchestration_path(
         dbt_project_dir=dbt_project_dir,
@@ -55,6 +56,11 @@ def build_auto_partition_change_detection_specs() -> list[dict]:
             enabled = bool(detector.get("enabled", False))
             if not enabled:
                 continue
+            if catalog is not None and "starrocks" not in catalog.model_destinations(model):
+                raise ValueError(
+                    f"Partition-change detector model '{model}' requires a StarRocks destination; "
+                    "SQL polling does not support MSSQL-only models"
+                )
 
             job_name = detector.get("job_name")
             if not isinstance(job_name, str) or not job_name.strip():
@@ -117,9 +123,14 @@ def build_auto_partition_change_detection_specs() -> list[dict]:
 
 
 def build_auto_partition_change_propagation_specs() -> list[dict]:
-    manifest = load_manifest()
-    existing_models = {m.name for m in iter_models(manifest)}
-    model_relations = _build_model_relation_index(manifest)
+    catalog = destinations.get_destination_catalog() if destinations.is_destination_routing_enabled() else None
+    if catalog is not None:
+        existing_models = catalog.model_names
+        model_relations = {model: catalog.preferred_model_key(model) for model in existing_models}
+    else:
+        manifest = load_manifest()
+        existing_models = {m.name for m in iter_models(manifest)}
+        model_relations = _build_model_relation_index(manifest)
     dbt_project_dir = get_dbt_project_dir()
     cfg_path = resolve_orchestration_path(
         dbt_project_dir=dbt_project_dir,
@@ -173,6 +184,10 @@ def build_auto_partition_change_propagation_specs() -> list[dict]:
                     minimum_interval_seconds=minimum_interval_seconds,
                 )
 
+                if catalog is not None:
+                    # The factory expands the logical model to all destination variants.
+                    spec.pop("upstream_model_relation", None)
+
                 if spec["name"] in specs_by_name:
                     duplicates[spec["name"]].append(upstream_model)
                 specs_by_name[spec["name"]] = spec
@@ -181,4 +196,12 @@ def build_auto_partition_change_propagation_specs() -> list[dict]:
         details = ", ".join([f"{name}: {sorted(models)}" for name, models in sorted(duplicates.items())])
         raise ValueError(f"Duplicate propagation spec names in dagsterization.yml partition_change.propagators: {details}")
 
-    return [specs_by_name[name] for name in sorted(specs_by_name.keys())]
+    specs = [specs_by_name[name] for name in sorted(specs_by_name.keys())]
+    if catalog is not None:
+        from .propagator.factory import expand_destination_propagation_specs
+
+        specs = expand_destination_propagation_specs(specs)
+        names = [spec["name"] for spec in specs]
+        if len(names) != len(set(names)):
+            raise ValueError("Duplicate destination-specific partition propagation sensor names")
+    return specs

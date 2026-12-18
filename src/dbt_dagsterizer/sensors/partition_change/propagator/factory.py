@@ -5,8 +5,44 @@ import time
 
 import dagster as dg
 
+from ....dbt import destinations
+from ....jobs.dbt.factory import destination_job_selection, resolve_sensor_asset_selection
+
+
+def expand_destination_propagation_specs(specs: list[dict]) -> list[dict]:
+    if not destinations.is_destination_routing_enabled():
+        return specs
+    catalog = destinations.get_destination_catalog()
+    expanded = []
+    for spec in specs:
+        if spec.get("destination"):
+            expanded.append(spec)
+            continue
+        relation = spec.get("upstream_model_relation")
+        if relation:
+            if relation[0] not in {"dbt", "dbt_mssql"}:
+                raise ValueError(f"Cannot determine destination for propagation asset key {relation}")
+            variants = [("starrocks" if relation[0] == "dbt" else "mssql", relation)]
+        else:
+            model = spec["upstream_dbt_model"]
+            if model not in catalog.model_names:
+                raise ValueError(f"Partition-change propagation references missing dbt model '{model}'")
+            variants = [
+                (destination, catalog.bindings[destination].model_key(model))
+                for destination in catalog.model_destinations(model)
+            ]
+        for destination, key in variants:
+            expanded.append({
+                **spec,
+                "name": spec["name"] if destination == "starrocks" else f"{spec['name']}_{destination}",
+                "destination": destination,
+                "upstream_model_relation": key,
+            })
+    return expanded
+
 
 def build_partition_propagation_sensors(*, specs: list[dict], jobs_by_name: dict) -> list[dg.SensorDefinition]:
+    specs = expand_destination_propagation_specs(specs)
     sensors: list[dg.SensorDefinition] = []
     duplicated = _get_duplicated_spec_names(specs)
     if duplicated:
@@ -23,6 +59,8 @@ def build_partition_propagation_sensors(*, specs: list[dict], jobs_by_name: dict
         minimum_interval_seconds = int(spec.get("minimum_interval_seconds", 30))
 
         job = jobs_by_name[job_name]
+        destination = spec.get("destination")
+        target_selection = destination_job_selection(job, destination) if destination else None
         if upstream_model_relation:
             upstream_asset_key = dg.AssetKey(upstream_model_relation)
         else:
@@ -45,6 +83,10 @@ def build_partition_propagation_sensors(*, specs: list[dict], jobs_by_name: dict
             minimum_interval_seconds=minimum_interval_seconds,
         )
         def _sensor(context: dg.SensorEvaluationContext):
+            asset_selection = resolve_sensor_asset_selection(target_selection, context)
+            if asset_selection == []:
+                yield dg.SkipReason(f"Job '{job_name}' has no {destination} assets selected")
+                return
             cursor = (context.cursor or "").strip()
             now = time.time()
 
@@ -123,6 +165,7 @@ def build_partition_propagation_sensors(*, specs: list[dict], jobs_by_name: dict
                 yield dg.RunRequest(
                     partition_key=partition_key,
                     run_key=run_key,
+                    asset_selection=asset_selection,
                     tags={
                         "luban/upstream_dbt_model": upstream_dbt_model,
                         "luban/upstream_asset_key": upstream_asset_key.to_user_string(),
