@@ -12,10 +12,12 @@ from ...orchestration_config import (
     load_or_create as load_orch,
 )
 from ...resources.dbt import get_dbt_project_dir
+from ...schedule_skip import build_should_execute, parse_schedule_skip
 
 
-def _get_global_timezone() -> str:
-    """Read the global timezone from dagsterization.yml, defaulting to UTC."""
+def _get_schedule_settings():
+    cfg = {}
+    execution_timezone = "UTC"
     try:
         dbt_project_dir = get_dbt_project_dir()
         cfg_path = resolve_orchestration_path(
@@ -23,9 +25,10 @@ def _get_global_timezone() -> str:
             path_=Path(default_orchestration_path(dbt_project_dir=dbt_project_dir).name),
         )
         cfg = load_orch(cfg_path)
-        return normalize_timezone(cfg.get("timezone"), default="UTC")
+        execution_timezone = normalize_timezone(cfg.get("timezone"), default="UTC")
     except Exception:
-        return "UTC"
+        pass
+    return execution_timezone, parse_schedule_skip(cfg.get("schedule_skip", {}))
 
 
 def get_observe_sources_schedules():
@@ -41,18 +44,24 @@ def get_observe_sources_schedules():
         return []
 
     cron_schedule = os.getenv("LUBAN_OBSERVE_SOURCES_CRON", "*/5 * * * *")
-    execution_timezone = _get_global_timezone()
-    return [
-        ScheduleDefinition(
-            name=(
-                "observe_sources_schedule"
-                if len(job_names) == 1
-                else f"observe_sources_schedule_{i}"
-            ),
-            cron_schedule=cron_schedule,
-            job_name=job_name,
-            default_status=DefaultScheduleStatus.RUNNING,
-            execution_timezone=execution_timezone,
+    execution_timezone, skip_config = _get_schedule_settings()
+    schedules = []
+    for i, job_name in enumerate(job_names, start=1):
+        name = (
+            "observe_sources_schedule"
+            if len(job_names) == 1
+            else f"observe_sources_schedule_{i}"
         )
-        for i, job_name in enumerate(job_names, start=1)
-    ]
+        schedules.append(
+            ScheduleDefinition(
+                name=name,
+                cron_schedule=cron_schedule,
+                job_name=job_name,
+                default_status=DefaultScheduleStatus.RUNNING,
+                execution_timezone=execution_timezone,
+                should_execute=build_should_execute(
+                    skip_config.policy_for(name), execution_timezone
+                ),
+            )
+        )
+    return schedules

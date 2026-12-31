@@ -18,6 +18,7 @@ from ..orchestration_config import (
 from ..orchestration_config import index as index_orch
 from ..orchestration_config import save as save_orch
 from ..resources import RESOURCE_KEYS
+from ..schedule_skip import parse_schedule_skip
 from .common import (
     destination_routing_configured,
     existing_model_names,
@@ -261,6 +262,10 @@ def validate_orchestration(
     orchestration_path: Path,
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
+    try:
+        parse_schedule_skip(orchestration.get("schedule_skip", {}))
+    except ValueError as exc:
+        issues.append(ValidationIssue("error", str(exc)))
     existing_models = existing_model_names(manifest)
     try:
         idx = index_orch(orchestration)
@@ -747,6 +752,10 @@ def validate_orchestration(
 
 def validate_orchestration_structure(*, orchestration: dict[str, Any]) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
+    try:
+        parse_schedule_skip(orchestration.get("schedule_skip", {}))
+    except ValueError as exc:
+        issues.append(ValidationIssue("error", str(exc)))
 
     # Validate timezone
     raw_tz = orchestration.get("timezone")

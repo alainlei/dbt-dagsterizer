@@ -273,6 +273,55 @@ dbt-dagsterizer meta schedule \
   --enabled
 ```
 
+### `meta schedule-skip`
+
+Configures weekday and time-range exclusions for all schedule types without creating a schedule or selecting models. Omit `--name` to set global defaults; provide a schedule name to replace that schedule's policy.
+
+```bash
+dbt-dagsterizer meta schedule-skip \
+  --dbt-project-dir ./dbt_project \
+  --days sat,sun \
+  --time-range "12:00-13:00" \
+  --time-range "22:00-06:00"
+
+dbt-dagsterizer meta schedule-skip \
+  --name orders_daily_schedule \
+  --time-range "fri@22:00-06:00" \
+  --time-range "mon,tue,wed,thu,fri@12:00-13:00"
+```
+
+Flags:
+
+- `--dbt-project-dir` / `--path`: project directory and orchestration file (defaults `./dbt_project` / `dagsterization.yml`).
+- `--name`: exact Dagster schedule name; omit for global rules. Generated replication and numbered observation schedules are supported.
+- `--days`: comma-separated weekdays (`mon`…`sun`, case-insensitive) to skip all day.
+- `--time-range`: repeatable `HH:MM-HH:MM`, optionally prefixed by comma-separated weekdays and `@`. Multiple ranges are ORed. Overnight ranges use their starting weekday; start is inclusive and end exclusive.
+- `--disable`: requires `--name`; writes an empty override, opting the schedule out of global exclusions. It does not disable the schedule itself.
+- `--clear`: removes a named override to restore global inheritance, or clears global default rules while preserving named overrides.
+
+Supplying rules replaces the complete targeted policy, so fields not supplied become empty. Rule flags, `--clear`, and `--disable` are mutually exclusive actions. Other configuration and other overrides are preserved. No dbt parsing is requested.
+
+`--days` skips the entire weekday. To skip only a time range on specific weekdays and resume afterwards, qualify the range instead:
+
+```bash
+# Skip only 12:00-12:25 Monday-Friday; the 12:25 tick is eligible because end is exclusive.
+dbt-dagsterizer meta schedule-skip \
+  --time-range "mon,tue,wed,thu,fri@12:00-12:25"
+```
+
+```bash
+# Opt out of global skip rules.
+dbt-dagsterizer meta schedule-skip --name replicate_orders_schedule --disable
+
+# Restore inheritance for this schedule.
+dbt-dagsterizer meta schedule-skip --name replicate_orders_schedule --clear
+
+# Clear global rules, retaining named overrides.
+dbt-dagsterizer meta schedule-skip --clear
+```
+
+Exclusions use the scheduled tick time in the schedule execution timezone and affect scheduled runs only, not manual runs, sensors, or asset automation. Skipped ticks produce a Dagster skip reason and are not automatically replayed.
+
 ### `meta timezone`
 
 Sets the global schedule execution timezone in `dagsterization.yml`.

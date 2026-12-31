@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ruamel.yaml import YAML
 
 from .cron import validate_cron_expression
+from .schedule_skip import parse_schedule_skip, skip_policy_to_dict
 
 
 @dataclass(frozen=True)
@@ -353,6 +354,58 @@ def set_timezone(*, data: MutableMapping[str, Any], timezone: str) -> None:
         timezone: IANA timezone name (e.g. 'UTC', 'Asia/Shanghai')
     """
     data["timezone"] = normalize_timezone(timezone, default="UTC")
+
+
+def set_schedule_skip(
+    *,
+    data: MutableMapping[str, Any],
+    name: str | None = None,
+    days: list[str] | None = None,
+    time_ranges: list[dict[str, Any]] | None = None,
+    clear: bool = False,
+    disable: bool = False,
+) -> None:
+    has_rules = days is not None or time_ranges is not None
+    if sum((has_rules, clear, disable)) != 1:
+        raise ValueError("provide skip rules, --clear, or --disable, but not more than one")
+    if name is not None:
+        name = name.strip()
+        if not name:
+            raise ValueError("schedule name must be non-empty")
+    if disable and name is None:
+        raise ValueError("--disable requires --name")
+
+    existing = data.get("schedule_skip", {})
+    if not isinstance(existing, Mapping):
+        raise ValueError("schedule_skip must be a mapping")
+    config = dict(existing)
+    if name is None:
+        config.pop("days", None)
+        config.pop("time_ranges", None)
+        if has_rules:
+            raw_policy = {"days": days or [], "time_ranges": time_ranges or []}
+            config.update(skip_policy_to_dict(parse_schedule_skip(raw_policy).default))
+    else:
+        raw_overrides = config.get("overrides", {})
+        if not isinstance(raw_overrides, Mapping):
+            raise ValueError("schedule_skip.overrides must be a mapping")
+        overrides = dict(raw_overrides)
+        if clear:
+            overrides.pop(name, None)
+        elif disable:
+            overrides[name] = {}
+        else:
+            raw_policy = {"days": days or [], "time_ranges": time_ranges or []}
+            overrides[name] = skip_policy_to_dict(parse_schedule_skip(raw_policy).default)
+        if overrides:
+            config["overrides"] = overrides
+        else:
+            config.pop("overrides", None)
+    parse_schedule_skip(config)
+    if config:
+        data["schedule_skip"] = config
+    else:
+        data.pop("schedule_skip", None)
 
 
 def set_daily_config(

@@ -310,8 +310,10 @@ def test_job_and_schedule_caches_use_build_scope(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "_normalize_manual_job_specs", lambda _: [])
     monkeypatch.setattr(jobs, "build_auto_dbt_job_specs", lambda: [])
     monkeypatch.setattr(jobs, "build_dbt_asset_jobs", lambda *args, **kwargs: {"fresh": object()})
+    monkeypatch.setattr(schedules, "get_dbt_project_dir", lambda: tmp_path)
+    monkeypatch.setattr(schedules, "load_orch", lambda _: {})
     monkeypatch.setattr(schedules, "build_auto_dbt_schedule_specs", lambda: [])
-    monkeypatch.setattr(schedules, "build_dbt_schedules", lambda *args: [object()])
+    monkeypatch.setattr(schedules, "build_dbt_schedules", lambda *args, **kwargs: [object()])
     first_jobs, first_schedules = jobs.get_dbt_jobs_by_name(), schedules.get_dbt_schedules()
     assert jobs.get_dbt_jobs_by_name() is first_jobs
     assert schedules.get_dbt_schedules() is first_schedules

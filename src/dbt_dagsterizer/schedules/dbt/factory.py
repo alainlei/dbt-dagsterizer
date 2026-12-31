@@ -4,6 +4,7 @@ import dagster as dg
 
 from ...orchestration_config import normalize_timezone
 from ...partitions import add_months, month_floor
+from ...schedule_skip import ScheduleSkipConfig, build_should_execute
 
 
 def _with_optional_tick_suffix(*, run_key: str, scheduled_time, dedupe_across_ticks: bool) -> str:
@@ -22,6 +23,7 @@ def _build_daily_partitioned_schedule(
     dedupe_across_ticks: bool,
     default_status: dg.DefaultScheduleStatus,
     execution_timezone: str = "UTC",
+    should_execute=None,
 ):
     @dg.schedule(
         name=name,
@@ -29,6 +31,7 @@ def _build_daily_partitioned_schedule(
         job=job,
         default_status=default_status,
         execution_timezone=execution_timezone,
+        should_execute=should_execute,
     )
     def _schedule(context):
         scheduled_time = context.scheduled_execution_time or datetime.now(timezone.utc)
@@ -63,6 +66,7 @@ def _build_hourly_partitioned_schedule(
     dedupe_across_ticks: bool,
     default_status: dg.DefaultScheduleStatus,
     execution_timezone: str = "UTC",
+    should_execute=None,
 ):
     @dg.schedule(
         name=name,
@@ -70,6 +74,7 @@ def _build_hourly_partitioned_schedule(
         job=job,
         default_status=default_status,
         execution_timezone=execution_timezone,
+        should_execute=should_execute,
     )
     def _schedule(context):
         scheduled_time = context.scheduled_execution_time or datetime.now(timezone.utc)
@@ -108,6 +113,7 @@ def _build_monthly_partitioned_schedule(
     dedupe_across_ticks: bool,
     default_status: dg.DefaultScheduleStatus,
     execution_timezone: str = "UTC",
+    should_execute=None,
 ):
     @dg.schedule(
         name=name,
@@ -115,6 +121,7 @@ def _build_monthly_partitioned_schedule(
         job=job,
         default_status=default_status,
         execution_timezone=execution_timezone,
+        should_execute=should_execute,
     )
     def _schedule(context):
         scheduled_time = context.scheduled_execution_time or datetime.now(timezone.utc)
@@ -147,6 +154,7 @@ def _build_unpartitioned_schedule(
     job,
     default_status: dg.DefaultScheduleStatus,
     execution_timezone: str = "UTC",
+    should_execute=None,
 ):
     @dg.schedule(
         name=name,
@@ -154,6 +162,7 @@ def _build_unpartitioned_schedule(
         job=job,
         default_status=default_status,
         execution_timezone=execution_timezone,
+        should_execute=should_execute,
     )
     def _schedule(context):
         # Unpartitioned jobs have no partition keys, so every tick launches a run;
@@ -166,7 +175,9 @@ def _build_unpartitioned_schedule(
 def build_dbt_schedules(
     schedule_specs,
     jobs_by_name,
+    skip_config: ScheduleSkipConfig | None = None,
 ):
+    skip_config = skip_config or ScheduleSkipConfig()
     duplicated = set()
     seen = set()
     for spec in schedule_specs:
@@ -188,6 +199,10 @@ def build_dbt_schedules(
         job = jobs_by_name[spec["job_name"]]
         partition_type = spec.get("partition_type", "daily")
         dedupe_across_ticks = bool(spec.get("dedupe_across_ticks", True))
+        execution_timezone = normalize_timezone(spec.get("timezone"), default="UTC")
+        should_execute = build_should_execute(
+            skip_config.policy_for(spec["name"]), execution_timezone
+        )
 
         if partition_type == "daily":
             partition_offset_hours = int(spec.get("partition_offset_hours", 0))
@@ -206,7 +221,6 @@ def build_dbt_schedules(
 
             partition_offset_days = int(spec.get("partition_offset_days", 1))
             partition_lookback_days = int(spec.get("partition_lookback_days", 0))
-            execution_timezone = normalize_timezone(spec.get("timezone"), default="UTC")
             schedules_by_name[spec["name"]] = _build_daily_partitioned_schedule(
                 name=spec["name"],
                 cron_schedule=spec["cron_schedule"],
@@ -216,6 +230,7 @@ def build_dbt_schedules(
                 dedupe_across_ticks=dedupe_across_ticks,
                 default_status=default_status,
                 execution_timezone=execution_timezone,
+                should_execute=should_execute,
             )
             continue
 
@@ -236,7 +251,6 @@ def build_dbt_schedules(
 
             partition_offset_hours = int(spec.get("partition_offset_hours", 1))
             partition_lookback_hours = int(spec.get("partition_lookback_hours", 0))
-            execution_timezone = normalize_timezone(spec.get("timezone"), default="UTC")
             schedules_by_name[spec["name"]] = _build_hourly_partitioned_schedule(
                 name=spec["name"],
                 cron_schedule=spec["cron_schedule"],
@@ -246,6 +260,7 @@ def build_dbt_schedules(
                 dedupe_across_ticks=dedupe_across_ticks,
                 default_status=default_status,
                 execution_timezone=execution_timezone,
+                should_execute=should_execute,
             )
             continue
 
@@ -266,7 +281,6 @@ def build_dbt_schedules(
 
             partition_offset_months = int(spec.get("partition_offset_months", 1))
             partition_lookback_months = int(spec.get("partition_lookback_months", 0))
-            execution_timezone = normalize_timezone(spec.get("timezone"), default="UTC")
             schedules_by_name[spec["name"]] = _build_monthly_partitioned_schedule(
                 name=spec["name"],
                 cron_schedule=spec["cron_schedule"],
@@ -276,6 +290,7 @@ def build_dbt_schedules(
                 dedupe_across_ticks=dedupe_across_ticks,
                 default_status=default_status,
                 execution_timezone=execution_timezone,
+                should_execute=should_execute,
             )
             continue
 
@@ -293,13 +308,13 @@ def build_dbt_schedules(
                     f"Unpartitioned schedule '{spec['name']}' cannot set offset/lookback fields"
                 )
 
-            execution_timezone = normalize_timezone(spec.get("timezone"), default="UTC")
             schedules_by_name[spec["name"]] = _build_unpartitioned_schedule(
                 name=spec["name"],
                 cron_schedule=spec["cron_schedule"],
                 job=job,
                 default_status=default_status,
                 execution_timezone=execution_timezone,
+                should_execute=should_execute,
             )
             continue
 

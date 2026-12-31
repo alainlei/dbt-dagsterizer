@@ -534,6 +534,83 @@ dbt-dagsterizer meta schedule \
   --enabled
 ```
 
+### Skip Scheduled Runs on Weekdays or During Time Ranges
+
+Use the optional top-level `schedule_skip` section to exclude scheduled ticks across dbt, replication, and source-observation schedules. Rules do not affect manual runs, sensors, or asset automation.
+
+```yaml
+timezone: Asia/Shanghai
+schedule_skip:
+  days: [sat, sun]
+  time_ranges:
+    - start: "12:00"
+      end: "13:00"
+    - start: "22:00"
+      end: "06:00"
+  overrides:
+    orders_daily_schedule:
+      time_ranges:
+        - days: [fri]
+          start: "22:00"
+          end: "06:00"
+        - days: [mon, tue, wed, thu, fri]
+          start: "12:00"
+          end: "13:00"
+    replicate_orders_schedule: {}
+    observe_sources_schedule_2:
+      days: [sun]
+```
+
+- `days`: Whole weekdays to skip, using case-insensitive three-letter names `mon` through `sun`.
+- `time_ranges`: Any number of ranges. Each requires quoted `start` and `end` times in `HH:MM` format (`00:00`–`23:59`). Optional `days` restrict that range to specified starting weekdays; omit it to apply every day.
+- `overrides`: Policies keyed by exact **schedule name**, not job or model name. An override replaces the entire global policy; omitted fields are empty. `{}` opts that schedule out of global exclusions. An absent override inherits global rules.
+
+A tick is skipped if it matches a whole weekday **or any time range**. Multiple and overlapping ranges are supported. Range starts are inclusive and ends are exclusive; identical endpoints are rejected. `22:00`–`06:00` crosses midnight. A Friday-only overnight range includes Friday from 22:00 and Saturday before 06:00, but not Saturday night.
+
+Top-level `days` skips the entire weekday, not just the times listed in `time_ranges`. For example, this skips every tick Monday–Friday all day, and also skips 12:00–12:25 on weekends:
+
+```yaml
+# Incorrect if the goal is only a weekday lunch break: skips Monday-Friday all day.
+schedule_skip:
+  days: [mon, tue, wed, thu, fri]
+  time_ranges:
+    - start: "12:00"
+      end: "12:25"
+```
+
+To skip only 12:00–12:25 on weekdays and resume afterwards, put `days` on the time range instead:
+
+```yaml
+schedule_skip:
+  time_ranges:
+    - start: "12:00"
+      end: "12:25"
+      days: [mon, tue, wed, thu, fri]
+```
+
+With a `*/5 * * * *` schedule, ticks at 12:00, 12:05, 12:10, 12:15, and 12:20 are skipped on those weekdays; the 12:25 tick runs because `end` is exclusive. If no top-level `timezone` is configured, these times are evaluated in UTC.
+
+Rules use the scheduled tick's local time in the schedule execution timezone, not the evaluation wall clock or the partition date after offsets. Replication schedules also inherit the global timezone (default `UTC`); for non-UTC configurations, their default 00:30 cadence now uses local time instead of UTC.
+
+Skipped ticks appear in Dagster with a standard skip reason and produce no run requests. They are not queued for later replay, although subsequent normal lookbacks may still process their partitions. Omitting `schedule_skip` leaves schedule exclusions disabled.
+
+Generated replication names are `replicate_<model>_schedule`. Source observation uses `observe_sources_schedule` for one batch, or `observe_sources_schedule_1`, `observe_sources_schedule_2`, etc. for multiple batches; use the current batch names in overrides. Manual dbt schedule specs support the same named overrides.
+
+**CLI equivalent**:
+```bash
+dbt-dagsterizer meta schedule-skip \
+  --days sat,sun \
+  --time-range "12:00-13:00" \
+  --time-range "22:00-06:00"
+
+dbt-dagsterizer meta schedule-skip \
+  --name orders_daily_schedule \
+  --time-range "fri@22:00-06:00" \
+  --time-range "mon,tue,wed,thu,fri@12:00-13:00"
+
+dbt-dagsterizer meta schedule-skip --name replicate_orders_schedule --disable
+```
+
 ### Schedule Offset Hours
 
 - `offset_hours: 1` (default): Run for the **previous hour's** partition

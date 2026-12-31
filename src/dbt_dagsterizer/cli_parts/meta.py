@@ -19,6 +19,7 @@ from ..orchestration_config import (
     set_group_job,
     set_model_destinations,
     set_python_job,
+    set_schedule_skip,
     set_ssrs_report,
     validate_callable_path,
 )
@@ -576,6 +577,64 @@ def build_meta_group() -> click.Group:
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
             _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
+        click.echo(str(target))
+
+    @meta.command("schedule-skip")
+    @click.option("--dbt-project-dir", default="./dbt_project", show_default=True)
+    @click.option("--path", "path_", default="dagsterization.yml", show_default=True)
+    @click.option("--name", default=None, help="Schedule override name; omit for global rules")
+    @click.option("--days", default=None, help="Comma-separated weekdays (mon..sun)")
+    @click.option(
+        "--time-range", "time_ranges", multiple=True,
+        help="Repeatable HH:MM-HH:MM or mon,tue@HH:MM-HH:MM exclusion",
+    )
+    @click.option("--clear", is_flag=True, help="Remove rules; named overrides resume inheritance")
+    @click.option("--disable", is_flag=True, help="Opt a named schedule out of global skip rules")
+    def meta_schedule_skip(
+        dbt_project_dir: str,
+        path_: str,
+        name: str | None,
+        days: str | None,
+        time_ranges: tuple[str, ...],
+        clear: bool,
+        disable: bool,
+    ) -> None:
+        if days is not None and not days.strip():
+            raise click.ClickException("--days must contain weekdays (mon..sun)")
+        ranges = []
+        for value in time_ranges:
+            weekdays, separator, time_range = value.partition("@")
+            if not separator:
+                time_range = weekdays
+            endpoints = time_range.split("-")
+            if len(endpoints) != 2:
+                raise click.ClickException(
+                    "--time-range must be HH:MM-HH:MM or mon,tue@HH:MM-HH:MM"
+                )
+            window: dict[str, Any] = {"start": endpoints[0], "end": endpoints[1]}
+            if separator:
+                window["days"] = weekdays.split(",")
+            ranges.append(window)
+
+        dbt_project_path = resolve_dir_arg(dbt_project_dir)
+        if not dbt_project_path.exists():
+            raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
+        target = orchestration_path(dbt_project_dir=dbt_project_path, path_=path_)
+        data = load_orch(target)
+        try:
+            set_schedule_skip(
+                data=data,
+                name=name,
+                days=days.split(",") if days is not None else None,
+                time_ranges=ranges if time_ranges else None,
+                clear=clear,
+                disable=disable,
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        save_orchestration_with_validation(
+            target=target, data=data, dbt_project_dir=dbt_project_path, prepare=False,
+        )
         click.echo(str(target))
 
     @meta.group("partition-change")

@@ -8,11 +8,14 @@ import dagster as dg
 
 from ...orchestration_config import normalize_timezone
 from ...partitions import add_months, month_floor
+from ...schedule_skip import ScheduleSkipConfig, build_should_execute
 
 logger = logging.getLogger(__name__)
 
 
-def build_replication_schedules(schedule_specs: list[dict]) -> list:
+def build_replication_schedules(
+    schedule_specs: list[dict], skip_config: ScheduleSkipConfig | None = None
+) -> list:
     """Build Dagster schedules for replication jobs."""
     if not schedule_specs:
         return []
@@ -20,6 +23,7 @@ def build_replication_schedules(schedule_specs: list[dict]) -> list:
     from ...jobs.replication import get_replication_jobs_by_name
     jobs_by_name = get_replication_jobs_by_name()
 
+    skip_config = skip_config or ScheduleSkipConfig()
     schedules: list = []
     for spec in schedule_specs:
         job_name = spec["job_name"]
@@ -28,6 +32,9 @@ def build_replication_schedules(schedule_specs: list[dict]) -> list:
         partition_type = spec.get("partition_type", "unpartitioned")
         enabled = spec.get("enabled", True)
         execution_timezone = normalize_timezone(spec.get("timezone"), default="UTC")
+        should_execute = build_should_execute(
+            skip_config.policy_for(schedule_name), execution_timezone
+        )
         offset_hours = int(spec.get("partition_offset_hours", spec.get("offset_hours", 1)))
         lookback_hours = int(spec.get("partition_lookback_hours", spec.get("lookback_hours", 0)))
         offset_days = int(spec.get("partition_offset_days", spec.get("offset_days", 1)))
@@ -49,6 +56,7 @@ def build_replication_schedules(schedule_specs: list[dict]) -> list:
                 job=job,
                 default_status=default_status,
                 execution_timezone=execution_timezone,
+                should_execute=should_execute,
             )
             def _unpartitioned_schedule(context):
                 return dg.RunRequest()
@@ -62,6 +70,7 @@ def build_replication_schedules(schedule_specs: list[dict]) -> list:
                 job=job,
                 default_status=default_status,
                 execution_timezone=execution_timezone,
+                should_execute=should_execute,
             )
             def _daily_schedule(context):
                 scheduled_time = context.scheduled_execution_time or datetime.now(timezone.utc)
@@ -81,6 +90,7 @@ def build_replication_schedules(schedule_specs: list[dict]) -> list:
                 job=job,
                 default_status=default_status,
                 execution_timezone=execution_timezone,
+                should_execute=should_execute,
             )
             def _hourly_schedule(context):
                 scheduled_time = context.scheduled_execution_time or datetime.now(timezone.utc)
@@ -101,6 +111,7 @@ def build_replication_schedules(schedule_specs: list[dict]) -> list:
                 job=job,
                 default_status=default_status,
                 execution_timezone=execution_timezone,
+                should_execute=should_execute,
             )
             def _monthly_schedule(context):
                 scheduled_time = context.scheduled_execution_time or datetime.now(timezone.utc)

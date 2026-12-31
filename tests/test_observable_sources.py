@@ -798,6 +798,7 @@ def test_routed_source_jobs_observe_only_starrocks(monkeypatch):
     )
     from dbt_dagsterizer.dbt.destinations import DestinationBinding
     from dbt_dagsterizer.jobs.sources.jobs import get_observe_sources_jobs
+    from dbt_dagsterizer.schedule_skip import ScheduleSkipConfig
     from dbt_dagsterizer.schedules.sources.schedules import get_observe_sources_schedules
 
     bindings = [
@@ -821,7 +822,8 @@ def test_routed_source_jobs_observe_only_starrocks(monkeypatch):
         lambda: pytest.fail("Explicit observer keys do not require dbt assets"),
     )
     monkeypatch.setattr(
-        "dbt_dagsterizer.schedules.sources.schedules._get_global_timezone", lambda: "UTC"
+        "dbt_dagsterizer.schedules.sources.schedules._get_schedule_settings",
+        lambda: ("UTC", ScheduleSkipConfig()),
     )
     observable_assets = build_observable_source_assets(
         dbt_assets=[], source_specs=automation.load_filtered_observable_sources()
